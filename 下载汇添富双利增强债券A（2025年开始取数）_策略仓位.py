@@ -2,7 +2,9 @@
 
 直接运行自动下载000406、006961及510500，输出 fund_000406.xlsx。
 最右列“策略仓位（下一交易日目标）”由当日完整数据判断，空仓红字。
-按附件主方案实现，2025年首日初始空仓，30个共同交易日后开始判断。
+按修改后策略A“20日线双向确认”实现，2025年首日初始空仓，第30个共同交易日起判断。
+均线买入和恢复买入须确认000406复权净值不低于自身MA20。
+保护期外跌破MA20也可均线卖出，涨幅买入及6日保护、等待规则继续适用。
 原有2024年预热仅用于原有20日均线列，不提前触发策略交易。
 
 可离线复算，将三份原始XLSX放在同一目录，然后运行
@@ -220,6 +222,7 @@ def save_xlsx(rows, etf_rows, reference_rows, out_file=None):
     worksheet["H1"].comment = Comment(
         "当日三份数据公布后判断，下一交易日按000406净值申赎后的目标仓位。"
         "这不是当日已经成交的仓位。前29个共同交易日初始空仓。"
+        "采用策略A：均线买入须确认净值≥MA20，保护期外跌破MA20可均线卖出。"
         "数据不齐的行留空，请查看批注。原20日均线状态列不等于策略均线条件。",
         "策略说明",
     )
@@ -338,6 +341,8 @@ def strategy_positions(fund_rows, etf_prices, reference_rows):
         golden = [round(mean(j, fast) - mean(j, slow), 12) > 0
                   for j, (fast, slow) in enumerate(((5, 30), (5, 30), (10, 20)))]
         ma20 = mean(0, 20)
+        # 与均线使用相同的复权序列，等于MA20时仍允许均线买入。
+        below_ma20 = round(index[0][-1] - ma20, 12) < 0
         if ma20_previous is None:
             ma20_previous = sum(index[0][-21:-1]) / 20
         falling = round(ma20 - ma20_previous, 12) < 0
@@ -351,11 +356,11 @@ def strategy_positions(fund_rows, etf_prices, reference_rows):
             state = f"保护期第{7 - (until - i)}日" if timed else "普通持有"
             if down and (timed or falling):
                 pending = "跌卖"
-            elif not timed and (not f or not (e or b)):
+            elif not timed and (not f or not (e or b) or below_ma20):
                 pending = "均卖"
         else:
             state = f"等待期第{7 - (until - i)}日" if timed else ("跌卖后等待已结束" if after_drop else "普通空仓")
-            if not timed and f and ((e or b) if after_drop else (e and b)):
+            if not timed and not below_ma20 and f and ((e or b) if after_drop else (e and b)):
                 pending = "恢复买" if after_drop else "均买"
             elif up:
                 pending = "涨买"
