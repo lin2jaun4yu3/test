@@ -1,15 +1,19 @@
-"""000406 下载与策略仓位判断，依赖 requests、openpyxl。
+"""000406 下载与策略1仓位判断，依赖 requests、openpyxl。
 
-直接运行自动下载000406、006961及510500，输出 fund_000406.xlsx。
-最右列“策略仓位（下一交易日目标）”由当日完整数据判断，空仓红字。
-按附件修正版A“20日线双向确认”实现，2025年首日初始空仓，第30个共同交易日起判断。
-均线买入及恢复买入要求000406复权净值不低于自身20日线。
-保护期外跌破20日线也按均线卖出，保护期及涨跌幅买卖仍依照附件执行。
-输出时替换旧策略列，前7列保留，最右侧仅有1列新策略仓位，不添加批注。
-原有2024年预热仅用于原有20日均线列，不提前触发策略交易。
+直接运行下载000406、006961和中证500指数（000905），输出 fund_000406.xlsx。
+前6列保留，删除原20日均线状态和旧策略列，新增第7列“策略1仓位（下一交易日目标）”。
+结果只有“持仓”或“空仓”，空仓为红色，不添加批注。
+策略1为上传文本所述三标的规则，保护期和等待期各3个交易日，赎回须持有满7个自然日。
+假设申购、赎回均于成交后下一开放日确认，确认日差至少7天免赎回费。
+T日数据确认，下一开放日净值成交。初始空仓，2025年第30个共同交易日起判断。
 
-可离线复算，将三份原始XLSX放在同一目录，然后运行
-python 本脚本.py --local-data 数据目录 --output fund_000406_含策略.xlsx
+离线运行（用原始数据，不读取任何旧仓位列）
+python 本脚本.py --local-data 数据目录 --output fund_000406_策略1.xlsx
+目录内放 fund_000406.xlsx、fund_006961.xlsx、中证500_2021起.xlsx。
+也可通过 --index-file 指定中证500指数文件。不要使用510500 ETF代替指数。
+输出仅含三份数据齐备的日期，尾部不齐会在终端提示。
+节假日计算优先使用指数已公布的实际交易日，尾部采用2025/2026年休市表。
+之后年度须通过 --calendar 指定包含未来申赎及确认日的实际交易日文件。
 """
 
 import argparse
@@ -19,7 +23,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import re
-from datetime import date
+from datetime import date, timedelta
 
 import requests
 from openpyxl import Workbook
@@ -30,7 +34,7 @@ from openpyxl.utils import get_column_letter
 FUND_CODE = "000406"
 FETCH_START_DATE = "2024-11-01"
 OUTPUT_START_DATE = "2025-01-01"
-END_DATE = date.today().strftime("%Y-%m-%d")
+END_DATE = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 OUT_FILE = f"fund_{FUND_CODE}.xlsx"
 COLUMN_WIDTH = 18
 
@@ -164,13 +168,13 @@ def enrich_rows(rows):
     return list(reversed(chronological_rows))
 
 
-def save_xlsx(rows, etf_rows, reference_rows, out_file=None):
+def save_xlsx(rows, index_rows, reference_rows, out_file=None, calendar_days=None):
     enriched_rows = enrich_rows(rows)
-    # 原策略列不读取、不沿用，每次只写入按修正版重新计算的一列。
-    decisions = strategy_positions(enriched_rows, etf_rows, enrich_rows(reference_rows))
+    # 前6列保留。策略从原始行情重算，不读取源表的旧仓位列。
+    decisions = strategy_positions(enriched_rows, index_rows, enrich_rows(reference_rows), calendar_days)
     output_rows = [
         row for row in enriched_rows
-        if row.get("FSRQ", "") >= OUTPUT_START_DATE
+        if row.get("FSRQ", "") in decisions
     ]
 
     workbook = Workbook()
@@ -184,7 +188,6 @@ def save_xlsx(rows, etf_rows, reference_rows, out_file=None):
             "日增长率(%)",
             "复权日收益率(%)",
             "分红送配",
-            "20日均线状态",
             POSITION_HEADER,
         ]
     )
@@ -198,16 +201,12 @@ def save_xlsx(rows, etf_rows, reference_rows, out_file=None):
                 to_number(row.get("JZZZL")),
                 row.get("adjusted_return"),
                 row.get("FHFCZ") or row.get("FHSP") or "",
-                row.get("ma20_status", ""),
                 decisions[row["FSRQ"]][0],
             ]
         )
-        target_cell = worksheet.cell(row=worksheet.max_row, column=8)
+        target_cell = worksheet.cell(row=worksheet.max_row, column=7)
         if target_cell.value == "空仓":
             target_cell.font = Font(color="FFFF0000")
-        status_cell = worksheet.cell(row=worksheet.max_row, column=7)
-        if status_cell.value == "死叉":
-            status_cell.font = Font(color="FFFF0000")
 
     for column_index in range(1, worksheet.max_column + 1):
         column_letter = get_column_letter(column_index)
@@ -219,21 +218,21 @@ def save_xlsx(rows, etf_rows, reference_rows, out_file=None):
         for cell in worksheet[column_letter][1:]:
             cell.number_format = "0.00"
 
-    worksheet.column_dimensions["H"].width = 32
+    worksheet.column_dimensions["G"].width = 32
     workbook.save(out_file or OUT_FILE)
     return len(output_rows)
 
 
 
-POSITION_HEADER = "策略仓位（下一交易日目标）"
+POSITION_HEADER = "策略1仓位（下一交易日目标）"
 
 
-def fetch_etf_prices():
-    """510500 日线前复权收盘价，前复权的相邻比值用于涨跌和均线。"""
+def fetch_index_prices():
+    """中证500指数000905的日线收盘价。"""
     response = requests.get(
         "https://push2his.eastmoney.com/api/qt/stock/kline/get",
         params={
-            "secid": "1.510500", "klt": "101", "fqt": "1",
+            "secid": "1.000905", "klt": "101", "fqt": "0",
             "beg": FETCH_START_DATE.replace("-", ""),
             "end": END_DATE.replace("-", ""),
             "lmt": "10000", "fields1": "f1,f2,f3,f4,f5,f6",
@@ -246,7 +245,7 @@ def fetch_etf_prices():
     payload = response.json()
     lines = (payload.get("data") or {}).get("klines")
     if not lines or payload.get("rc") not in (None, 0):
-        raise RuntimeError("510500 未取得有效复权行情，未生成仓位")
+        raise RuntimeError("000905 未取得有效指数行情，未生成仓位")
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     result = {}
     for line in lines:
@@ -254,120 +253,178 @@ def fetch_etf_prices():
         day, close = fields[0], to_number(fields[2])
         if not FETCH_START_DATE <= day <= END_DATE:
             continue
-        # 当天15点前的ETF日线尚未完成，不作为收盘信号。
+        # 当天15点前的指数日线尚未完成，不作为收盘信号。
         if day == now.date().isoformat() and now.hour < 15:
             continue
         if close is None or not math.isfinite(close) or close <= 0:
-            raise ValueError(f"510500 {day} 复权价格无效")
+            raise ValueError(f"000905 {day} 指数收盘价无效")
         if day in result:
-            raise ValueError(f"510500 日期重复 {day}")
+            raise ValueError(f"000905 日期重复 {day}")
         result[day] = close
     if not result:
-        raise RuntimeError("510500 无已完成的日线行情")
+        raise RuntimeError("000905 无已完成的日线行情")
     return result
 
 
-def strategy_positions(fund_rows, etf_prices, reference_rows):
-    """返回日期到下一交易日目标及批注的映射，不读取未来数据。"""
+# 上交所2025、2026年工作日休市日期。历史还以实际指数日期为准。
+CLOSED_RANGES = {
+    2025: (("01-01", "01-01"), ("01-28", "02-04"), ("04-04", "04-04"),
+           ("05-01", "05-05"), ("06-02", "06-02"), ("10-01", "10-08")),
+    2026: (("01-01", "01-02"), ("02-16", "02-23"), ("04-06", "04-06"),
+           ("05-01", "05-05"), ("06-19", "06-19"), ("09-25", "09-25"),
+           ("10-01", "10-07")),
+}
+
+
+def read_calendar(filename):
+    """只读取日期列，不从未来行情读取价格或信号。"""
+    import csv
+    if filename.suffix.lower() == ".csv":
+        with filename.open(encoding="utf-8-sig", newline="") as stream:
+            values = [r.get("日期", r.get("Date", "")) for r in csv.DictReader(stream)]
+    else:
+        from openpyxl import load_workbook
+        book = load_workbook(filename, read_only=True, data_only=True)
+        try:
+            rows = iter(book.active.values)
+            headers = next(rows)
+            col = headers.index("日期") if "日期" in headers else headers.index("Date")
+            values = [r[col] for r in rows]
+        finally:
+            book.close()
+    return sorted({v.strftime("%Y-%m-%d") if hasattr(v, "strftime") else str(v)[:10]
+                   for v in values if v})
+
+
+def strategy_positions(fund_rows, index_prices, reference_rows, calendar_days=None):
+    """策略1，返回当日数据确认后的下一开放日目标。不沿用旧表仓位。"""
+    from bisect import bisect_right
     def by_date(rows):
-        result = {}
+        out = {}
         for row in rows:
             day = row["FSRQ"]
             if not OUTPUT_START_DATE <= day <= END_DATE:
                 continue
-            if day in result:
+            if day in out:
                 raise ValueError(f"日期重复 {day}")
-            result[day] = row
-        return result
+            out[day] = row
+        return out
 
     fund, ref = by_date(fund_rows), by_date(reference_rows)
-    common = sorted(set(fund) & set(ref) & set(etf_prices))
+    common = sorted(set(fund) & set(ref) & set(index_prices))
     if not common:
-        raise ValueError("三只标的没有共同交易日，无法判断策略")
-    # 允许尾部等待最新净值，禁止跳过中间缺失日而扭曲计时及涨跌。
-    for label, dates in [("000406", fund), ("510500", etf_prices), ("006961", ref)]:
+        raise ValueError("三份数据没有共同日期")
+    for name, dates in [("000406", fund), ("000905", index_prices), ("006961", ref)]:
         inside = {d for d in dates if common[0] <= d <= common[-1]}
         if inside != set(common):
-            raise ValueError(f"{label} 历史日期与其他标的不一致，请补齐中间缺失数据")
+            raise ValueError(f"{name} 历史交易日缺失，请补全后计算")
     if min(fund) != common[0]:
-        raise ValueError("参考行情缺少起始日，无法从初始空仓重演策略")
+        raise ValueError("参考数据缺少基金起始日期，不能重演策略")
+    if common[0] != "2025-01-02":
+        raise ValueError("策略1需从2025-01-02初始空仓重演，请提供完整历史")
+    omitted = sorted(set(fund) - set(common))
+    if omitted:
+        print(f"提示：截至{common[-1]}三方数据齐备；尾部{len(omitted)}个基金净值日未输出，等待参考数据。")
 
-    result = {
-        d: (None, "当日参考数据尚未齐备，无法更新下一交易日目标，请补齐后重新运行。")
-        for d in fund
-    }
-    index = [[], [], []]
-    held = False
-    after_drop = False
+    sessions = sorted(set(index_prices) | set(common) | set(calendar_days or []))
+    def next_session(day):
+        i = bisect_right(sessions, day)
+        if i < len(sessions):
+            return sessions[i]
+        current = date.fromisoformat(day)
+        for _ in range(40):
+            current += timedelta(days=1)
+            if current.weekday() >= 5:
+                continue
+            if current.year not in CLOSED_RANGES:
+                raise ValueError(f"{current.year}年开放日历尚未提供，请用--calendar提供未来交易日。")
+            md = current.strftime("%m-%d")
+            if not any(a <= md <= b for a, b in CLOSED_RANGES[current.year]):
+                return current.isoformat()
+        raise ValueError("无法确定下一开放日，请检查交易日历")
+
+    result = {}
+    series = [[], [], []]
+    held = after_drop = False
     until = -1
-    pending = ""
-    ma20_previous = None
+    pending = locked = ""
+    confirmation = None
     for i, day in enumerate(common):
-        # 前一交易日的信号在本日净值执行，再读取本日数据判断下一交易日。
+        # 昨日指令按本日净值成交。以后读到的日数据只用于新信号。
         if pending:
             held = pending.endswith("买")
-            after_drop = pending == "跌卖"
-            until = i + 6 if pending in ("涨买", "跌卖") else -1
-            pending = ""
-        raw = [fund[day].get("adjusted_return"), None, ref[day].get("adjusted_return")]
-        if i:
-            raw[1] = (etf_prices[day] / etf_prices[common[i - 1]] - 1) * 100
-        for j in (0, 2):
-            nav = to_number((fund if j == 0 else ref)[day].get("DWJZ"))
-            if nav is None or not math.isfinite(nav) or nav <= 0:
-                raise ValueError(f"{day} 基金净值无效")
-        for j in range(3):
-            if i == 0:
-                index[j].append(1.0)
+            if held:
+                confirmation = next_session(day)
             else:
-                if raw[j] is None or not math.isfinite(raw[j]) or raw[j] <= -100:
-                    raise ValueError(f"{day} 第{j + 1}只标的缺少有效复权收益")
-                index[j].append(index[j][-1] * (1 + raw[j] / 100))
+                confirmation = None
+            after_drop = pending == "跌卖"
+            until = i + 3 if pending in ("涨买", "跌卖") else -1
+            pending = locked = ""
+        daily = [fund[day].get("adjusted_return"), None, ref[day].get("adjusted_return")]
+        close = to_number(index_prices[day])
+        if close is None or not math.isfinite(close) or close <= 0:
+            raise ValueError(f"000905 {day} 收盘价无效")
+        if i:
+            daily[1] = (close / index_prices[common[i-1]] - 1) * 100
+        for j, data in [(0, fund), (2, ref)]:
+            nav = to_number(data[day].get("DWJZ"))
+            if nav is None or not math.isfinite(nav) or nav <= 0:
+                raise ValueError(f"{day}基金净值无效")
+        for j in range(3):
+            if not i:
+                series[j].append(1.0)
+            else:
+                value = to_number(daily[j])
+                if value is None or not math.isfinite(value) or value <= -100:
+                    raise ValueError(f"{day}第{j+1}份行情缺少有效复权收益")
+                daily[j] = value
+                series[j].append(series[j][-1] * (1 + value / 100))
         if i < 29:
-            result[day] = ("空仓", f"共同交易日第{i + 1}日，未满30日，策略初始空仓。")
+            result[day] = ("空仓", "不足30个共同交易日，初始空仓。")
             continue
 
-        def mean(j, window):
-            return sum(index[j][-window:]) / window
-
-        # 仅消除浮点尾差，使用12位小数比较，不使用Excel显示的两位收益。
-        golden = [round(mean(j, fast) - mean(j, slow), 12) > 0
-                  for j, (fast, slow) in enumerate(((5, 30), (5, 30), (10, 20)))]
+        def mean(j, w):
+            return sum(series[j][-w:]) / w
+        f, ix, b = [round(mean(j, a) - mean(j, z), 12) > 0
+                    for j, (a, z) in enumerate(((10,20),(10,20),(20,30)))]
         ma20 = mean(0, 20)
-        # 使用与MA20相同的复权序列；等于均线时允许均线买入。
-        below_ma20 = round(index[0][-1] - ma20, 12) < 0
-        if ma20_previous is None:
-            ma20_previous = sum(index[0][-21:-1]) / 20
-        falling = round(ma20 - ma20_previous, 12) < 0
-        ma20_previous = ma20
-        daily = [round(v / 100, 12) if v is not None else 0 for v in raw]
-        up = sum(v > t for v, t in zip(daily, (.005, .015, .002))) >= 2
-        down = sum(v < -t for v, t in zip(daily, (.005, .015, .002))) >= 2
+        below = round(series[0][-1] - ma20, 12) < 0
+        previous = sum(series[0][-21:-1]) / 20
+        falling = round(ma20 - previous, 12) < 0
+        values = [round(v / 100, 12) for v in daily]
+        up = sum(v > lim for v, lim in zip(values, (.005, .02, .001))) >= 2
+        down = sum(v < -lim for v, lim in zip(values, (.005, .02, .001))) >= 2
         timed = i < until
-        f, e, b = golden
+        state = "保护期" if held and timed else "等待期" if timed else "普通判断"
         if held:
-            state = f"保护期第{7 - (until - i)}日" if timed else "普通持有"
-            if down and (timed or falling):
-                pending = "跌卖"
-            elif not timed and (not f or not (e or b) or below_ma20):
-                pending = "均卖"
+            if not locked:
+                if down and (timed or falling):
+                    locked = "跌卖"
+                elif not timed and (not f or not (ix or b) or below):
+                    locked = "均卖"
+            if locked:
+                redemption = next_session(day)
+                redemption_confirm = next_session(redemption)
+                # 与上一轮回测相同，按确认日期差计算七个自然日。
+                age = (date.fromisoformat(redemption_confirm)
+                       - date.fromisoformat(confirmation)).days
+                if age >= 7:
+                    pending = locked
         else:
-            state = f"等待期第{7 - (until - i)}日" if timed else ("跌卖后等待已结束" if after_drop else "普通空仓")
-            if not timed and not below_ma20 and f and ((e or b) if after_drop else (e and b)):
+            if not timed and not below and f and ((ix or b) if after_drop else (ix and b)):
                 pending = "恢复买" if after_drop else "均买"
             elif up:
                 pending = "涨买"
         target = pending.endswith("买") if pending else held
         result[day] = (
             "持仓" if target else "空仓",
-            f"本日净值成交后为{'持仓' if held else '空仓'}。{state}。"
-            f"本日数据确认的信号为{pending or '无操作'}。"
-            "本格为下一交易日按净值执行后的目标。",
+            f"当日成交后{'持仓' if held else '空仓'}，{state}，"
+            f"已锁定卖因{locked or '无'}，下一开放日指令{pending or '无'}。"
         )
     return result
 
 
-def load_local_data(directory):
+def load_local_data(directory, index_file=None):
     """读取用户同格式的三份原始XLSX，保留已有完整精度复权收益。"""
     from openpyxl import load_workbook
 
@@ -404,32 +461,35 @@ def load_local_data(directory):
             result.append(row)
         return sorted(result, key=lambda row: row["FSRQ"], reverse=True)
 
-    etf = {}
-    for row in records("510500_open_adj_close_daily.xlsx"):
-        value = to_number(row.get("Adj Close"))
+    index_prices = {}
+    for row in records(index_file or "中证500_2021起.xlsx"):
+        value = to_number(row.get("Adj Close", row.get("Close")))
         if value is None or not math.isfinite(value) or value <= 0:
-            raise ValueError("本地510500复权收盘价无效")
-        if row["_date"] in etf:
-            raise ValueError("本地510500日期重复")
-        etf[row["_date"]] = value
-    return fund_records("fund_000406.xlsx"), etf, fund_records("fund_006961.xlsx")
+            raise ValueError("本地000905指数收盘价无效")
+        if row["_date"] in index_prices:
+            raise ValueError("本地000905日期重复")
+        index_prices[row["_date"]] = value
+    return fund_records("fund_000406.xlsx"), index_prices, fund_records("fund_006961.xlsx")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-data", type=Path, help="从同目录的三份原始XLSX离线计算")
     parser.add_argument("--output", type=Path, default=Path(OUT_FILE), help="输出XLSX路径")
+    parser.add_argument("--index-file", type=Path, help="离线中证500指数表，默认数据目录内中证500_2021起.xlsx")
+    parser.add_argument("--calendar", type=Path, help="额外交易日CSV或XLSX，含日期或Date列，可提供下一年度开放日")
     args = parser.parse_args()
+    calendar_days = read_calendar(args.calendar) if args.calendar else None
     if args.local_data:
-        nav_rows, etf_prices, reference_rows = load_local_data(args.local_data)
+        nav_rows, index_prices, reference_rows = load_local_data(args.local_data, args.index_file)
     else:
         nav_rows = fetch_fund_nav()
         reference_rows = fetch_fund_nav("006961")
-        etf_prices = fetch_etf_prices()
-    count = save_xlsx(nav_rows, etf_prices, reference_rows, args.output)
+        index_prices = fetch_index_prices()
+    count = save_xlsx(nav_rows, index_prices, reference_rows, args.output, calendar_days)
     print(f"已保存 {args.output}")
     print(f"输出区间 {OUTPUT_START_DATE} 至 {END_DATE}，共 {count} 条记录")
-    print("最右列已替换为修正版A计算的下一交易日目标，空仓为红字，且不添加批注。数据未齐的行留空。")
+    print("已保留原前6列，第7列为策略1的下一交易日目标；空仓为红字。仅输出三方数据齐备日期。")
 
 
 if __name__ == "__main__":
