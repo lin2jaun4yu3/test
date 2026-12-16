@@ -18,6 +18,10 @@ Missing confirmation data marks subsequent positions as 待核对 and is listed
 in a 数据提示 worksheet. The XLSX follows the supplied VIG workbook formatting: Calibri 11 pt,
 left/center alignment, plain headers, width 14, red flat/uncertain states.
 
+Close detection uses the current exchange-local clock, not the last trade
+timestamp. DIA and VOO also recover recent missing daily records from hourly
+bars. Genuinely missing confirmation data still produces 待核对.
+
 Signals are confirmed at each completed daily close and executed at the next
 trading day's open. A live intraday VTV row is shown with the effective position
 state but is not used to trigger a new signal.
@@ -100,6 +104,8 @@ def build_rows(
     end_date: date,
     intraday_payload: dict | None = None,
     realtime_payload: dict | None = None,
+    *,
+    now: datetime | None = None,
 ) -> list[dict[str, str]]:
     chart = payload.get("chart", {})
     if chart.get("error"):
@@ -126,24 +132,40 @@ def build_rows(
     regular_period = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
     regular_session_start = regular_period.get("start")
     regular_session_end = regular_period.get("end")
-    latest_session_in_progress = bool(
-        latest_market_time
-        and (
-            (
-                regular_session_start is not None
-                and regular_session_end is not None
-                and regular_session_start <= latest_market_time < regular_session_end
-            )
-            or (
-                (regular_session_start is None or regular_session_end is None)
-                and time(9, 30)
-                <= datetime.fromtimestamp(latest_market_time, tz=exchange_tz).time()
-                < time(16, 0)
-            )
-        )
-    )
+    # regularMarketTime is the last trade timestamp, which may be 15:59:59
+    # after the exchange has already closed. Use the current clock to decide
+    # whether a session has ended; use the quote timestamp only for its date.
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        raise ValueError("now must include a timezone")
+    exchange_now = current_time.astimezone(exchange_tz)
+
+    def session_completed(trade_date: date) -> bool:
+        if trade_date < exchange_now.date():
+            return True
+        if trade_date > exchange_now.date():
+            return False
+        if regular_session_end is not None:
+            close_time = datetime.fromtimestamp(regular_session_end, tz=exchange_tz)
+            if close_time.date() == trade_date:
+                return exchange_now >= close_time
+        # Missing or rolled-over session metadata: use the regular US close.
+        # The metadata above handles early closes when supplied by Yahoo.
+        return exchange_now.time() >= time(16, 0)
+
     latest_session_completed = bool(
-        latest_market_time and not latest_session_in_progress
+        latest_market_date and session_completed(latest_market_date)
+    )
+    latest_session_in_progress = bool(
+        latest_market_date == exchange_now.date()
+        and not latest_session_completed
+        and (
+            exchange_now.timestamp() >= regular_session_start
+            if regular_session_start is not None
+            and datetime.fromtimestamp(regular_session_start, tz=exchange_tz).date()
+                == latest_market_date
+            else exchange_now.time() >= time(9, 30)
+        )
     )
 
     timestamps = data.get("timestamp") or []
@@ -162,7 +184,7 @@ def build_rows(
         adjusted_close = adjclose[index] if index < len(adjclose) else None
         close = closes[index] if index < len(closes) else None
         adj_close_price = adjusted_close if adjusted_close is not None else close
-        if trade_date == latest_market_date and not latest_session_completed:
+        if not session_completed(trade_date):
             continue
         if open_price is None or close is None or adj_close_price is None:
             continue
@@ -192,15 +214,12 @@ def build_rows(
     # completed sessions only, so an in-progress session is never mistaken for
     # a completed daily bar.
     if intraday_payload is not None and rows:
-        latest_daily_date = max(date.fromisoformat(row["Date"]) for row in rows)
-        latest_completed_date = latest_daily_date
-        if latest_session_completed and latest_market_date is not None:
-            latest_completed_date = max(latest_completed_date, latest_market_date)
         known_dates = {date.fromisoformat(row["Date"]) for row in rows}
         hourly_rows = aggregate_intraday_rows(intraday_payload, end_date)
 
         for trade_date, hourly_row in sorted(hourly_rows.items()):
-            if trade_date in known_dates or trade_date > latest_completed_date:
+            if (trade_date in known_dates or trade_date > end_date
+                    or not session_completed(trade_date)):
                 continue
 
             factor = nearest_adjustment_factor(trade_date, adjustment_factors)
@@ -769,6 +788,22 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def fetch_benchmark_rows(symbol: str, end_date: date) -> list[dict[str, str]]:
+    """Fetch benchmark daily history and recover recent missing sessions."""
+    payload = fetch_yahoo_chart(symbol, FETCH_START_DATE, end_date)
+    try:
+        hourly = fetch_yahoo_chart(
+            symbol,
+            max(FETCH_START_DATE, end_date - timedelta(days=RECENT_INTRADAY_LOOKBACK_DAYS)),
+            end_date,
+            interval=GAP_INTERVAL,
+        )
+    except Exception as exc:
+        hourly = None
+        print(f"Warning: {symbol} recent hourly gap check failed: {exc}", file=sys.stderr)
+    return build_rows(payload, end_date, intraday_payload=hourly)
+
+
 def main() -> None:
     args = parse_args()
     output_file = Path(__file__).resolve().with_name(OUTPUT_FILE_NAME)
@@ -808,10 +843,8 @@ def main() -> None:
 
         # DIA and VOO are required by Strategy 7A. Their daily bars are used
         # only after session completion; VTV keeps its existing live-row update.
-        dia_payload = fetch_yahoo_chart(DIA_SYMBOL, FETCH_START_DATE, today)
-        voo_payload = fetch_yahoo_chart(VOO_SYMBOL, FETCH_START_DATE, today)
-        dia_rows = build_rows(dia_payload, today)
-        voo_rows = build_rows(voo_payload, today)
+        dia_rows = fetch_benchmark_rows(DIA_SYMBOL, today)
+        voo_rows = fetch_benchmark_rows(VOO_SYMBOL, today)
 
         all_vtv_rows = build_rows(payload, today, intraday_payload, realtime_payload)
         diagnostics: list[dict[str, str]] = []
