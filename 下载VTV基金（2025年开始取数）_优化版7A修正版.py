@@ -4,8 +4,9 @@
 Output:
     VTV_open_adj_close_daily.xlsx
 
-The output keeps the original VTV price/indicator columns and adds a final
-"仓位状态" column (持仓 / 空仓). DIA and VOO daily data are fetched internally
+The output contains Date, Open, Adj Open, Close, Adj Close, 复权日收益率,
+and a final "仓位状态" column (持仓 / 空仓). The moving-average status
+remains internal to the strategy and is not exported. DIA and VOO daily data are fetched internally
 because Strategy 7A uses all three ETFs to determine VTV's position.
 
 Strategy history starts in 2020 so the 2025-onward output has a continuous
@@ -14,7 +15,8 @@ The visible XLSX data still starts on 2025-01-01.
 
 Revision: threshold comparisons use 12 decimal places of fractional returns.
 Missing confirmation data marks subsequent positions as 待核对 and is listed
-in a 数据提示 worksheet. All column headers use Microsoft YaHei, 11 pt, bold.
+in a 数据提示 worksheet. The XLSX follows the supplied VIG workbook formatting: Calibri 11 pt,
+left/center alignment, plain headers, width 14, red flat/uncertain states.
 
 Signals are confirmed at each completed daily close and executed at the next
 trading day's open. A live intraday VTV row is shown with the effective position
@@ -57,7 +59,6 @@ XLSX_FIELDNAMES = [
     "Close",
     "Adj Close",
     "复权日收益率",
-    "10日/20日均线状态",
     POSITION_FIELD,
 ]
 
@@ -655,16 +656,16 @@ def build_workbook_rels_xml(has_notes: bool = False) -> str:
 
 
 def build_styles_xml() -> str:
+    # Match the supplied VIG workbook without requiring a template at runtime.
     return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <numFmts count="2">
     <numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>
     <numFmt numFmtId="165" formatCode="0.00"/>
   </numFmts>
-  <fonts count="3">
-    <font><sz val="11"/><name val="Microsoft YaHei"/><charset val="134"/><family val="2"/></font>
-    <font><sz val="11"/><name val="Microsoft YaHei"/><charset val="134"/><family val="2"/><color rgb="FFFF0000"/></font>
-    <font><b/><sz val="11"/><name val="Microsoft YaHei"/><charset val="134"/><family val="2"/></font>
+  <fonts count="2">
+    <font><sz val="11"/><name val="Calibri"/></font>
+    <font><sz val="11"/><name val="Calibri"/><color rgb="FFFF0000"/></font>
   </fonts>
   <fills count="2">
     <fill><patternFill patternType="none"/></fill>
@@ -672,12 +673,11 @@ def build_styles_xml() -> str:
   </fills>
   <borders count="1"><border/></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="5">
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
-    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-    <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
-    <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+  <cellXfs count="4">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
   </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>"""
@@ -690,7 +690,7 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
         for column_index, value in enumerate(values, start=1):
             cell_ref = f"{column_letter(column_index)}{row_number}"
             if row_number == 1:
-                cells_xml.append(f'<c r="{cell_ref}" s="4" t="inlineStr"><is><t>{escape(value)}</t></is></c>')
+                cells_xml.append(f'<c r="{cell_ref}" t="inlineStr"><is><t>{escape(value)}</t></is></c>')
             elif column_index == 1 and value:
                 trade_date = datetime.strptime(value, "%Y-%m-%d").date()
                 excel_serial = (trade_date - date(1899, 12, 30)).days
@@ -723,16 +723,12 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
                 cells_xml.append(
                     f'<c r="{cell_ref}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
                 )
-        height = ' ht="24" customHeight="1"' if row_number == 1 else ""
-        rows_xml.append(f'<row r="{row_number}"{height}>{"".join(cells_xml)}</row>')
+        rows_xml.append(f'<row r="{row_number}">{"".join(cells_xml)}</row>')
 
     return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cols>
-    <col min="1" max="5" width="14" customWidth="1"/>
-    <col min="6" max="6" width="18" customWidth="1"/>
-    <col min="7" max="7" width="24" customWidth="1"/>
-    <col min="8" max="8" width="16" customWidth="1"/>
+    <col min="1" max="{len(XLSX_FIELDNAMES)}" width="14" customWidth="1"/>
   </cols>
   <sheetData>
     {"".join(rows_xml)}
@@ -744,7 +740,7 @@ def build_notes_xml(rows: list[list[str]]) -> str:
     items = []
     for i, values in enumerate(rows, 1):
         cells = "".join(
-            f'<c r="{column_letter(j)}{i}" s="{4 if i == 1 else 0}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+            f'<c r="{column_letter(j)}{i}" s="0" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
             for j, value in enumerate(values, 1)
         )
         items.append(f'<row r="{i}">{cells}</row>')
