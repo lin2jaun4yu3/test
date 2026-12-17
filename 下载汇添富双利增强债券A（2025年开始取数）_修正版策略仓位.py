@@ -2,7 +2,9 @@
 
 直接运行下载000406、006961和中证500指数（000905），输出到脚本同目录的 fund_000406.xlsx。
 运行失败时，完整错误写入脚本同目录的 fund_000406_error.log。
-行情接口遇到代理连接错误时自动尝试直连，已成功直连的主机在本次运行中继续使用直连。
+基金净值接口代理失败后尝试直连。中证500日线沿用已跑通脚本的东方财富重试及腾讯后备接口。
+两家日线接口均失败时，读取同目录的中证500_2021起.xlsx，也可用--index-file指定。
+本地指数表尾部未更新时，仅输出三份行情都齐备的日期，并打印实际截止日。
 前6列保留，删除原20日均线状态和旧策略列，新增第7列“新版策略1仓位（下一交易日目标）”。
 结果只有“持仓”或“空仓”，空仓为红色，不添加批注。
 新版策略1采用000406的10/20日线、中证500的5/30日线、006961的20/30日线。
@@ -21,7 +23,17 @@ python 本脚本.py --local-data 数据目录 --output fund_000406_策略1.xlsx
 之后年度须通过 --calendar 指定包含未来申赎及确认日的实际交易日文件。
 """
 
+from __future__ import annotations
+
 import argparse
+import hashlib
+import json
+import random
+import secrets
+import time
+import urllib.parse
+import urllib.request
+import uuid
 import math
 import sys
 import traceback
@@ -286,32 +298,172 @@ def save_xlsx(rows, index_rows, reference_rows, out_file=None, calendar_days=Non
 POSITION_HEADER = "新版策略1仓位（下一交易日目标）"
 
 
-def fetch_index_prices():
-    """中证500指数000905的日线收盘价。"""
-    response = get_market_response(
-        "https://push2his.eastmoney.com/api/qt/stock/kline/get",
-        params={
-            "secid": "1.000905", "klt": "101", "fqt": "0",
-            "beg": FETCH_START_DATE.replace("-", ""),
-            "end": END_DATE.replace("-", ""),
-            "lmt": "10000", "fields1": "f1,f2,f3,f4,f5,f6",
-            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+INDEX_SYMBOL = "000905"
+TENCENT_HISTORY_DAYS = 1000
+USER_AGENTS = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) "
+    "Gecko/20100101 Firefox/128.0",
+)
+
+
+def generate_st_nvi() -> str:
+    """生成东方财富认证接口需要的临时浏览器标识。"""
+    charset = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+    random_text = "".join(secrets.choice(charset) for _ in range(21))
+    return random_text + hashlib.sha256(random_text.encode("utf-8")).hexdigest()[:4]
+
+
+def get_eastmoney_nid(user_agent: str) -> str | None:
+    """获取东方财富临时访问令牌；失败时返回None，由普通请求继续尝试。"""
+    fingerprint = lambda: hashlib.md5(str(uuid.uuid4()).encode("utf-8")).hexdigest()
+    body = json.dumps(
+        {
+            "osPlatform": "Windows",
+            "sourceType": "WEB",
+            "osversion": "Windows 10.0",
+            "language": "zh-CN",
+            "timezone": "Asia/Shanghai",
+            "webDeviceInfo": {
+                "screenResolution": random.choice(("1920X1080", "2560X1440", "3840X2160")),
+                "userAgent": user_agent,
+                "canvasKey": fingerprint(),
+                "webglKey": fingerprint(),
+                "fontKey": fingerprint(),
+                "audioKey": fingerprint(),
+            },
         },
-        headers={"User-Agent": HEADERS["User-Agent"], "Referer": "https://quote.eastmoney.com/"},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        "https://anonflow2.eastmoney.com/backend/api/webreport",
+        data=body,
+        method="POST",
+        headers={
+            "User-Agent": user_agent,
+            "Cookie": f"st_nvi={generate_st_nvi()}",
+            "Content-Type": "application/json",
+            "Accept": "application/json,text/plain,*/*",
+            "Origin": "https://quote.eastmoney.com",
+            "Referer": "https://quote.eastmoney.com/",
+        },
     )
-    response.raise_for_status()
-    payload = response.json()
-    lines = (payload.get("data") or {}).get("klines")
-    if not lines or payload.get("rc") not in (None, 0):
-        raise RuntimeError("000905 未取得有效指数行情，未生成仓位")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return (payload.get("data") or {}).get("nid")
+    except Exception:
+        return None
+
+
+def fetch_eastmoney_history(
+    secid: str, start_date: date, end_date: date, adjustment: int = 0
+) -> dict:
+    """从东方财富公开行情接口下载中证500日线；指数仅使用不复权(fqt=0)。"""
+    params = urllib.parse.urlencode(
+        {
+            "secid": secid,
+            "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+            "klt": "101",
+            "fqt": str(adjustment),
+            "lmt": "100000",
+            "beg": start_date.strftime("%Y%m%d"),
+            "end": end_date.strftime("%Y%m%d"),
+            "fields1": "f1,f2,f3,f4,f5,f6",
+            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+            "_": str(int(time.time() * 1000)),
+        }
+    )
+    hosts = (
+        "push2his.eastmoney.com",
+        "91.push2his.eastmoney.com",
+        "push2his.eastmoney.com",
+        "91.push2his.eastmoney.com",
+    )
+    last_error: Exception | None = None
+    for attempt, host in enumerate(hosts, start=1):
+        url = f"https://{host}/api/qt/stock/kline/get?{params}"
+        user_agent = random.choice(USER_AGENTS)
+        nid = get_eastmoney_nid(user_agent)
+        cookie = f"nid18={nid}" if nid else ""
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": user_agent,
+                "Referer": "https://quote.eastmoney.com/",
+                "Accept": "application/json,text/plain,*/*",
+                "Cookie": cookie,
+                "Connection": "close",
+            },
+        )
+        print(f"中证500：尝试东方财富日线 {host}（{attempt}/{len(hosts)}）")
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            last_error = exc
+            if attempt < len(hosts):
+                time.sleep(attempt)
+
+    raise RuntimeError(f"连接行情接口失败：{last_error}") from last_error
+
+
+def fetch_tencent_klines(
+    start_date: date, end_date: date, adjusted: bool
+) -> dict[str, str]:
+    """下载腾讯指数日线，按日期保存开盘价和收盘价（无复权调整）。"""
+    symbol = f"sh{INDEX_SYMBOL}"
+    adjustment = ""  # 中证500无需前复权，统一请求原始指数点位。
+    klines: dict[str, str] = {}
+    while start_date <= end_date:
+        chunk_end = min(start_date + timedelta(days=TENCENT_HISTORY_DAYS - 1), end_date)
+        params = urllib.parse.urlencode(
+            {"param": f"{symbol},day,{start_date},{chunk_end},{TENCENT_HISTORY_DAYS},{adjustment}"}
+        )
+        request = urllib.request.Request(
+            f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?{params}",
+            headers={
+                "User-Agent": USER_AGENTS[0],
+                "Referer": "https://gu.qq.com/",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.load(response)
+        if payload.get("code") != 0:
+            raise RuntimeError(f"腾讯日线接口返回错误：{payload.get('msg') or payload.get('code')}")
+        stock = (payload.get("data") or {}).get(symbol) or {}
+        series = stock.get("day") or stock.get("qfqday")
+        for fields in series or []:
+            if len(fields) < 3:
+                continue
+            trade_date = date.fromisoformat(fields[0])
+            if start_date <= trade_date <= chunk_end:
+                open_price, close_price = map(float, fields[1:3])
+                if math.isfinite(open_price) and math.isfinite(close_price) and open_price > 0 and close_price > 0:
+                    klines[fields[0]] = f"{trade_date},{open_price:.4f},{close_price:.4f}"
+        start_date = chunk_end + timedelta(days=1)
+
+    if not klines:
+        raise RuntimeError(f"腾讯行情没有返回{INDEX_SYMBOL}的指数日线。")
+    return klines
+
+
+def parse_index_closes(klines, required_days=None):
+    """读取指数日线收盘点位，盘中日线不参加交易信号。"""
     now = datetime.now(CHINA_TIMEZONE)
     result = {}
-    for line in lines:
+    for line in klines:
         fields = line.split(",")
+        if len(fields) < 3:
+            raise ValueError("中证500日线记录缺少日期或收盘价")
         day, close = fields[0], to_number(fields[2])
+        date.fromisoformat(day)
         if not FETCH_START_DATE <= day <= END_DATE:
             continue
-        # 当天15点前的指数日线尚未完成，不作为收盘信号。
         if day == now.date().isoformat() and now.hour < 15:
             continue
         if close is None or not math.isfinite(close) or close <= 0:
@@ -321,7 +473,81 @@ def fetch_index_prices():
         result[day] = close
     if not result:
         raise RuntimeError("000905 无已完成的日线行情")
+    if required_days:
+        # 尾部尚未更新可按原规则等待，区间内历史缺失则改用下一数据源。
+        days = sorted(d for d in required_days if OUTPUT_START_DATE <= d <= END_DATE)
+        if not days:
+            raise ValueError("基金缺少策略起始日以来的数据")
+        if days[0] not in result:
+            raise ValueError(f"指数行情缺少策略起始日 {days[0]}")
+        last = min(days[-1], max(result))
+        missing = [d for d in days if d <= last and d not in result]
+        if missing:
+            raise ValueError(f"指数日线缺少基金历史日期 {missing[0]}")
     return result
+
+
+def load_index_file(filename, required_days=None):
+    """读取已生成的中证500指数表，只使用原始日期和收盘点位。"""
+    from openpyxl import load_workbook
+    book = load_workbook(filename, read_only=True, data_only=True)
+    try:
+        rows = iter(book.active.values)
+        columns = next(rows)
+        date_col = columns.index("日期") if "日期" in columns else columns.index("Date")
+        close_col = columns.index("Adj Close") if "Adj Close" in columns else columns.index("Close")
+        lines = []
+        for row in rows:
+            value = row[date_col]
+            if not value:
+                continue
+            day = value.strftime("%Y-%m-%d") if hasattr(value, "strftime") else str(value)[:10]
+            lines.append(f"{day},0,{row[close_col]}")
+    finally:
+        book.close()
+    result = parse_index_closes(lines, required_days)
+    print(f"中证500日线数据源：本地文件 {Path(filename).resolve()}，最后日期{max(result)}")
+    return result
+
+
+def fetch_index_prices(required_days=None, index_file=None):
+    """按已跑通的指数脚本取数，东方财富失败后改用腾讯sh000905。"""
+    if index_file is not None:
+        return load_index_file(index_file, required_days)
+    start = date.fromisoformat(FETCH_START_DATE)
+    end = date.fromisoformat(END_DATE)
+    try:
+        payload = fetch_eastmoney_history("1.000905", start, end, adjustment=0)
+        lines = (payload.get("data") or {}).get("klines")
+        if payload.get("rc") != 0 or not lines:
+            raise RuntimeError("东方财富未返回有效中证500日线")
+        result = parse_index_closes(lines, required_days)
+        print(f"中证500日线数据源：东方财富，共{len(result)}日，最后日期{max(result)}")
+        return result
+    except Exception as eastmoney_error:
+        eastmoney_message = str(eastmoney_error)
+        print(f"东方财富日线不可用，尝试腾讯行情：{eastmoney_error}")
+    try:
+        klines = fetch_tencent_klines(start, end, adjusted=False)
+        result = parse_index_closes(klines.values(), required_days)
+        print(f"中证500日线数据源：腾讯行情，共{len(result)}日，最后日期{max(result)}")
+        return result
+    except Exception as tencent_error:
+        local_index = SCRIPT_DIR / "中证500_2021起.xlsx"
+        if local_index.is_file():
+            print(f"腾讯日线也不可用：{tencent_error}；尝试读取已生成的中证500指数表。")
+            try:
+                return load_index_file(local_index, required_days)
+            except Exception as local_error:
+                raise RuntimeError(
+                    f"东方财富、腾讯和本地指数表均未成功。东方财富：{eastmoney_message}；"
+                    f"腾讯：{tencent_error}；本地指数表：{local_error}"
+                ) from local_error
+        raise RuntimeError(
+            f"中证500日线均未成功。东方财富：{eastmoney_message}；腾讯：{tencent_error}。"
+            "也可将已跑通的指数脚本生成的中证500_2021起.xlsx放到本脚本同目录，"
+            "或用--index-file指定该文件。"
+        ) from tencent_error
 
 
 # 上交所2025、2026年工作日休市日期。历史还以实际指数日期为准。
@@ -549,7 +775,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-data", type=Path, help="从同目录的三份原始XLSX离线计算")
     parser.add_argument("--output", type=Path, default=Path(OUT_FILE), help="输出XLSX路径")
-    parser.add_argument("--index-file", type=Path, help="离线中证500指数表，默认数据目录内中证500_2021起.xlsx")
+    parser.add_argument("--index-file", type=Path, help="指定中证500指数表，可配合在线基金下载或--local-data使用")
     parser.add_argument("--calendar", type=Path, help="额外交易日CSV或XLSX，含日期或Date列，可提供下一年度开放日")
     args = parser.parse_args()
     calendar_days = read_calendar(args.calendar) if args.calendar else None
@@ -558,10 +784,13 @@ def main():
     else:
         nav_rows = fetch_fund_nav()
         reference_rows = fetch_fund_nav("006961")
-        index_prices = fetch_index_prices()
+        required_days = {r["FSRQ"] for r in nav_rows} & {r["FSRQ"] for r in reference_rows}
+        index_prices = fetch_index_prices(required_days, args.index_file)
     count = save_xlsx(nav_rows, index_prices, reference_rows, args.output, calendar_days)
     print(f"已保存 {args.output}")
-    print(f"输出区间 {OUTPUT_START_DATE} 至 {END_DATE}，共 {count} 条记录")
+    common = ({r["FSRQ"] for r in nav_rows if OUTPUT_START_DATE <= r["FSRQ"] <= END_DATE}
+              & {r["FSRQ"] for r in reference_rows} & set(index_prices))
+    print(f"实际输出区间 {min(common)} 至 {max(common)}，共 {count} 条记录")
     print("已保留原前6列，第7列为新版策略1的下一交易日目标；空仓为红字。仅输出三方数据齐备日期。")
 
 
