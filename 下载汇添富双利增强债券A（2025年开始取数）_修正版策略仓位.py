@@ -2,6 +2,7 @@
 
 直接运行下载000406、006961和中证500指数（000905），输出到脚本同目录的 fund_000406.xlsx。
 运行失败时，完整错误写入脚本同目录的 fund_000406_error.log。
+行情接口遇到代理连接错误时自动尝试直连，已成功直连的主机在本次运行中继续使用直连。
 前6列保留，删除原20日均线状态和旧策略列，新增第7列“新版策略1仓位（下一交易日目标）”。
 结果只有“持仓”或“空仓”，空仓为红色，不添加批注。
 新版策略1采用000406的10/20日线、中证500的5/30日线、006961的20/30日线。
@@ -24,6 +25,7 @@ import argparse
 import math
 import sys
 import traceback
+from urllib.parse import urlsplit
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -74,6 +76,33 @@ HEADERS = {
 }
 
 
+# 仅记录本次运行中已成功直连的行情主机，不修改系统代理设置。
+_DIRECT_HOSTS = set()
+
+
+def get_market_response(url, **kwargs):
+    """先使用系统代理，代理连接失败时对同一HTTPS接口尝试直连。"""
+    host = urlsplit(url).hostname
+    kwargs.setdefault("timeout", (10, 30))
+    if host not in _DIRECT_HOSTS:
+        try:
+            return requests.get(url, **kwargs)
+        except requests.exceptions.ProxyError:
+            print(f"{host} 代理连接失败，正在尝试直接连接行情服务器……")
+    with requests.Session() as session:
+        session.trust_env = False
+        try:
+            response = session.get(url, **kwargs)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as exc:
+            raise RuntimeError(
+                f"无法连接行情服务器 {host}：系统代理不可用，直接连接也未成功。"
+                "请检查代理或网络连接，完整错误见日志。"
+            ) from exc
+    _DIRECT_HOSTS.add(host)
+    return response
+
+
 def fetch_fund_nav(fund_code=FUND_CODE):
     all_rows = []
 
@@ -87,7 +116,7 @@ def fetch_fund_nav(fund_code=FUND_CODE):
             f"&endDate={END_DATE}"
         )
 
-        resp = requests.get(url, headers={**HEADERS, "Referer": f"https://fundf10.eastmoney.com/jjjz_{fund_code}.html"}, timeout=30)
+        resp = get_market_response(url, headers={**HEADERS, "Referer": f"https://fundf10.eastmoney.com/jjjz_{fund_code}.html"})
         resp.raise_for_status()
         data = resp.json()
 
@@ -259,7 +288,7 @@ POSITION_HEADER = "新版策略1仓位（下一交易日目标）"
 
 def fetch_index_prices():
     """中证500指数000905的日线收盘价。"""
-    response = requests.get(
+    response = get_market_response(
         "https://push2his.eastmoney.com/api/qt/stock/kline/get",
         params={
             "secid": "1.000905", "klt": "101", "fqt": "0",
@@ -269,7 +298,6 @@ def fetch_index_prices():
             "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
         },
         headers={"User-Agent": HEADERS["User-Agent"], "Referer": "https://quote.eastmoney.com/"},
-        timeout=30,
     )
     response.raise_for_status()
     payload = response.json()
