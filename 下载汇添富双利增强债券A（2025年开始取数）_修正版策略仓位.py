@@ -1,9 +1,12 @@
-"""000406 下载与策略1仓位判断，依赖 requests、openpyxl。
+"""000406 下载与新版策略1仓位判断，依赖 requests、openpyxl。
 
 直接运行下载000406、006961和中证500指数（000905），输出 fund_000406.xlsx。
-前6列保留，删除原20日均线状态和旧策略列，新增第7列“策略1仓位（下一交易日目标）”。
+前6列保留，删除原20日均线状态和旧策略列，新增第7列“新版策略1仓位（下一交易日目标）”。
 结果只有“持仓”或“空仓”，空仓为红色，不添加批注。
-策略1为上传文本所述三标的规则，保护期和等待期各3个交易日，赎回须持有满7个自然日。
+新版策略1采用000406的10/20日线、中证500的5/30日线、006961的20/30日线。
+三者单日涨跌门槛分别为0.50%、2.00%、0.10%，同方向至少两项严格超过。
+保护期和等待期各3个交易日。申购确认日为第1天，第7个自然日收齐行情后重新判断。
+更早的卖出信号不保留，第7天起无有效卖出条件就继续持仓，之后逐日检查。
 假设申购、赎回均于成交后下一开放日确认，确认日差至少7天免赎回费。
 T日数据确认，下一开放日净值成交。初始空仓，2025年第30个共同交易日起判断。
 
@@ -224,7 +227,7 @@ def save_xlsx(rows, index_rows, reference_rows, out_file=None, calendar_days=Non
 
 
 
-POSITION_HEADER = "策略1仓位（下一交易日目标）"
+POSITION_HEADER = "新版策略1仓位（下一交易日目标）"
 
 
 def fetch_index_prices():
@@ -296,8 +299,20 @@ def read_calendar(filename):
                    for v in values if v})
 
 
+def sell_signal(day, confirmation, *, down, protected, falling, fund_gold, ref_gold, below):
+    """申购确认日为第1天，第7个自然日起按当日条件检查，不保留早期卖因。"""
+    ordinal = (date.fromisoformat(day) - date.fromisoformat(confirmation)).days + 1
+    if ordinal < 7:
+        return ""
+    if down and (protected or falling):
+        return "跌卖"
+    if not protected and (not fund_gold or not ref_gold or below):
+        return "均卖"
+    return ""
+
+
 def strategy_positions(fund_rows, index_prices, reference_rows, calendar_days=None):
-    """策略1，返回当日数据确认后的下一开放日目标。不沿用旧表仓位。"""
+    """新版策略1，返回当日数据确认后的下一开放日目标。"""
     from bisect import bisect_right
     def by_date(rows):
         out = {}
@@ -347,7 +362,7 @@ def strategy_positions(fund_rows, index_prices, reference_rows, calendar_days=No
     series = [[], [], []]
     held = after_drop = False
     until = -1
-    pending = locked = ""
+    pending = ""
     confirmation = None
     for i, day in enumerate(common):
         # 昨日指令按本日净值成交。以后读到的日数据只用于新信号。
@@ -359,7 +374,7 @@ def strategy_positions(fund_rows, index_prices, reference_rows, calendar_days=No
                 confirmation = None
             after_drop = pending == "跌卖"
             until = i + 3 if pending in ("涨买", "跌卖") else -1
-            pending = locked = ""
+            pending = ""
         daily = [fund[day].get("adjusted_return"), None, ref[day].get("adjusted_return")]
         close = to_number(index_prices[day])
         if close is None or not math.isfinite(close) or close <= 0:
@@ -386,7 +401,7 @@ def strategy_positions(fund_rows, index_prices, reference_rows, calendar_days=No
         def mean(j, w):
             return sum(series[j][-w:]) / w
         f, ix, b = [round(mean(j, a) - mean(j, z), 12) > 0
-                    for j, (a, z) in enumerate(((10,20),(10,20),(20,30)))]
+                    for j, (a, z) in enumerate(((10, 20), (5, 30), (20, 30)))]
         ma20 = mean(0, 20)
         below = round(series[0][-1] - ma20, 12) < 0
         previous = sum(series[0][-21:-1]) / 20
@@ -397,19 +412,22 @@ def strategy_positions(fund_rows, index_prices, reference_rows, calendar_days=No
         timed = i < until
         state = "保护期" if held and timed else "等待期" if timed else "普通判断"
         if held:
-            if not locked:
-                if down and (timed or falling):
-                    locked = "跌卖"
-                elif not timed and (not f or not (ix or b) or below):
-                    locked = "均卖"
-            if locked:
-                redemption = next_session(day)
-                redemption_confirm = next_session(redemption)
-                # 与上一轮回测相同，按确认日期差计算七个自然日。
+            pending = sell_signal(
+                day, confirmation, down=down, protected=timed, falling=falling,
+                fund_gold=f, ref_gold=ix or b, below=below,
+            )
+            if pending:
+                # T 日收齐数据后决定，下一开放日赎回，再按预计确认日核对费用。
+                redemption_confirm = next_session(next_session(day))
                 age = (date.fromisoformat(redemption_confirm)
                        - date.fromisoformat(confirmation)).days
-                if age >= 7:
-                    pending = locked
+                if age < 7:
+                    pending = ""
+            review_day = date.fromisoformat(confirmation) + timedelta(days=6)
+            if date.fromisoformat(day) < review_day:
+                state += f"，最早{review_day}收齐行情后复检，不保留早期卖因"
+            else:
+                state += "，仅按今日行情复检"
         else:
             if not timed and not below and f and ((ix or b) if after_drop else (ix and b)):
                 pending = "恢复买" if after_drop else "均买"
@@ -419,7 +437,7 @@ def strategy_positions(fund_rows, index_prices, reference_rows, calendar_days=No
         result[day] = (
             "持仓" if target else "空仓",
             f"当日成交后{'持仓' if held else '空仓'}，{state}，"
-            f"已锁定卖因{locked or '无'}，下一开放日指令{pending or '无'}。"
+            f"下一开放日指令{pending or '无'}。"
         )
     return result
 
@@ -489,7 +507,7 @@ def main():
     count = save_xlsx(nav_rows, index_prices, reference_rows, args.output, calendar_days)
     print(f"已保存 {args.output}")
     print(f"输出区间 {OUTPUT_START_DATE} 至 {END_DATE}，共 {count} 条记录")
-    print("已保留原前6列，第7列为策略1的下一交易日目标；空仓为红字。仅输出三方数据齐备日期。")
+    print("已保留原前6列，第7列为新版策略1的下一交易日目标；空仓为红字。仅输出三方数据齐备日期。")
 
 
 if __name__ == "__main__":
