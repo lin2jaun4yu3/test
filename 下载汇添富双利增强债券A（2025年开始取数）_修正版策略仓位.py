@@ -1,6 +1,7 @@
 """000406 下载与新版策略1仓位判断，依赖 requests、openpyxl。
 
-直接运行下载000406、006961和中证500指数（000905），输出 fund_000406.xlsx。
+直接运行下载000406、006961和中证500指数（000905），输出到脚本同目录的 fund_000406.xlsx。
+运行失败时，完整错误写入脚本同目录的 fund_000406_error.log。
 前6列保留，删除原20日均线状态和旧策略列，新增第7列“新版策略1仓位（下一交易日目标）”。
 结果只有“持仓”或“空仓”，空仓为红色，不添加批注。
 新版策略1采用000406的10/20日线、中证500的5/30日线、006961的20/30日线。
@@ -21,24 +22,50 @@ python 本脚本.py --local-data 数据目录 --output fund_000406_策略1.xlsx
 
 import argparse
 import math
+import sys
+import traceback
 from pathlib import Path
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
 
 import re
 from datetime import date, timedelta
 
-import requests
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font
-from openpyxl.utils import get_column_letter
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def report_error(exc):
+    """保留双击运行时可能来不及阅读的完整错误。"""
+    details = traceback.format_exc()
+    if isinstance(exc, ModuleNotFoundError):
+        details += (f"\n请使用运行本脚本的Python安装依赖：\n"
+                    f'"{sys.executable}" -m pip install requests openpyxl\n')
+    if isinstance(exc, PermissionError):
+        details += "\n请检查输出目录是否可写，若XLSX已在Excel中打开，请关闭后重试。\n"
+    print(f"生成XLSX失败：{exc}", file=sys.stderr)
+    error_file = SCRIPT_DIR / "fund_000406_error.log"
+    try:
+        error_file.write_text(details, encoding="utf-8")
+        print(f"完整错误已保存到 {error_file}", file=sys.stderr)
+    except OSError:
+        print(details, file=sys.stderr)
+
+
+try:
+    import requests
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
+    from openpyxl.utils import get_column_letter
+except ModuleNotFoundError as exc:
+    report_error(exc)
+    raise SystemExit(1)
 
 
 FUND_CODE = "000406"
 FETCH_START_DATE = "2024-11-01"
 OUTPUT_START_DATE = "2025-01-01"
-END_DATE = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-OUT_FILE = f"fund_{FUND_CODE}.xlsx"
+CHINA_TIMEZONE = timezone(timedelta(hours=8))
+END_DATE = datetime.now(CHINA_TIMEZONE).date().isoformat()
+OUT_FILE = SCRIPT_DIR / f"fund_{FUND_CODE}.xlsx"
 COLUMN_WIDTH = 18
 
 HEADERS = {
@@ -249,7 +276,7 @@ def fetch_index_prices():
     lines = (payload.get("data") or {}).get("klines")
     if not lines or payload.get("rc") not in (None, 0):
         raise RuntimeError("000905 未取得有效指数行情，未生成仓位")
-    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    now = datetime.now(CHINA_TIMEZONE)
     result = {}
     for line in lines:
         fields = line.split(",")
@@ -511,4 +538,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        report_error(exc)
+        sys.exit(1)
