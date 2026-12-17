@@ -109,6 +109,7 @@ def to_number(value):
 
 
 def enrich_rows(rows):
+    """计算复权收益及 MA5/MA30 状态，快线严格高于慢线才为金叉状态。"""
     enriched_rows = []
 
     # 数据按日期倒序排列，因此当前行的下一条记录就是上一交易日。
@@ -129,11 +130,12 @@ def enrich_rows(rows):
 
     for index, row in enumerate(chronological_rows):
         if index < 29:
-            row["ma30_status"] = "数据不足"
+            row["ma5_ma30_status"] = "数据不足"
             continue
 
+        ma5 = sum(item["adjusted_nav"] for item in chronological_rows[index - 4 : index + 1]) / 5
         ma30 = sum(item["adjusted_nav"] for item in chronological_rows[index - 29 : index + 1]) / 30
-        row["ma30_status"] = "金叉状态" if row["adjusted_nav"] >= ma30 else "死叉"
+        row["ma5_ma30_status"] = "金叉状态" if ma5 > ma30 else "死叉"
 
     return list(reversed(chronological_rows))
 
@@ -156,7 +158,7 @@ def save_xlsx(rows):
             "日增长率(%)",
             "复权日收益率(%)",
             "分红送配",
-            "30日均线状态",
+            "5日/30日均线状态",
         ]
     )
 
@@ -169,7 +171,7 @@ def save_xlsx(rows):
                 to_number(row.get("JZZZL")),
                 row.get("adjusted_return"),
                 row.get("FHFCZ") or row.get("FHSP") or "",
-                row.get("ma30_status", ""),
+                row.get("ma5_ma30_status", ""),
             ]
         )
 
