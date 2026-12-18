@@ -9,8 +9,10 @@ Rules:
     - Fetch start date: 2024-11-01 (used only to warm up MA5/MA10/MA20/MA30)
     - End date: automatically detected as today
     - Columns: Date, Open, Adj Open, Close, Adj Close, 复权日收益率,
-      10日/20日均线状态, 仓位状态
+      仓位状态, 收盘信号与次日操作
     - 仓位状态: 当日开盘后的实际仓位，空仓为红字
+    - 收盘信号与次日操作: 显示已触发的待买入/待卖出指令及原因
+    - “次日”指下一交易日；盘中行标记信号待确认，不发出新指令
     - 2025年首个交易日期初空仓；DIA/VOO行情仅用于信号
     - 收盘信号下一开盘执行，盘中行不产生新信号
     - 距离10日均线距离、距离30日均线距离: Calculated internally but not written to XLSX
@@ -26,7 +28,7 @@ Rules:
     - 复权日收益率: Daily return based on Adj Close, shown as percentage points without the percent sign
     - 离开5日/10日均线的距离: (Adj Close / corresponding adjusted MA - 1) * 100,
       shown as percentage points without the percent sign
-    - 10日/20日均线状态: Golden cross state when Adj MA10 > Adj MA20, death cross state otherwise
+    - 10日/20日均线状态: Calculated internally, not written to XLSX
     - 距离10日均线距离: (Adj Close / Adj MA10 - 1) * 100, shown with 2 decimal places
     - 距离30日均线距离: (Adj Close / Adj MA30 - 1) * 100, shown with 2 decimal places
     - 5日/30日均线状态: Golden cross state when Adj MA5 > Adj MA30, death cross state otherwise
@@ -58,6 +60,13 @@ REALTIME_LOOKBACK_DAYS = 2
 GAP_INTERVAL = "1h"
 REALTIME_INTERVAL = "1m"
 POSITION_FIELD = "仓位状态"
+SIGNAL_FIELD = "收盘信号与次日操作"
+SIGNAL_DESCRIPTIONS = {
+    "BUY_MA": "收盘后已触发、次日待买入（均线买入）",
+    "BUY_GAIN": "收盘后已触发、次日待买入（涨幅买入）",
+    "SELL_MA": "收盘后已触发、次日待卖出（均线卖出）",
+    "SELL_DROP": "收盘后已触发、次日待卖出（跌幅卖出）",
+}
 XLSX_FIELDNAMES = [
     "Date",
     "Open",
@@ -65,8 +74,8 @@ XLSX_FIELDNAMES = [
     "Close",
     "Adj Close",
     "复权日收益率",
-    "10日/20日均线状态",
     POSITION_FIELD,
+    SIGNAL_FIELD,
 ]
 
 
@@ -459,7 +468,8 @@ def add_strategy_position_status(
     """从2025年首个交易日期初空仓开始，输出当日开盘后的实际仓位。
 
     保护/等待期成交日为第1日，至第6日收盘仍有效。收盘产生的
-    指令只在下一行开盘生效。盘中行沿用已执行仓位，不产生新指令。
+    指令只在下一行开盘生效。单独输出收盘指令，不改变当日仓位。
+    盘中行沿用已执行仓位，显示信号待确认，不产生新指令。
     仅使用未先行舍入的复权价格判断门槛和均线。
     """
     sources = {}
@@ -536,8 +546,12 @@ def add_strategy_position_status(
             pending = ""
         row[POSITION_FIELD] = "持仓" if holding else "空仓"
         row["_next_open_position"] = row[POSITION_FIELD]
+        row[SIGNAL_FIELD] = "未触发买卖信号、继续" + row[POSITION_FIELD]
         result.append(row)
         if row.get("_is_completed", "1") != "1":
+            row[SIGNAL_FIELD] = (
+                "盘中未收盘、信号待确认（当前" + row[POSITION_FIELD] + "）"
+            )
             continue
         i = indices[day]
         if i < 29:
@@ -564,6 +578,7 @@ def add_strategy_position_status(
                 pending = "BUY_GAIN"
         if pending:
             row["_next_open_position"] = "持仓" if pending.startswith("BUY") else "空仓"
+            row[SIGNAL_FIELD] = SIGNAL_DESCRIPTIONS[pending]
     if not result:
         raise RuntimeError("2025年起没有可输出的FNDX行情。")
     return sorted(result, key=lambda r: r["Date"], reverse=True)
@@ -636,10 +651,10 @@ def build_styles_xml() -> str:
   <borders count="1"><border/></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
   <cellXfs count="4">
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
-    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-    <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
   </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>"""
@@ -664,9 +679,13 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
                 cells_xml.append(f'<c r="{cell_ref}" s="2"><v>{float(value):.2f}</v></c>')
             elif (
                 row_number > 1
-                and XLSX_FIELDNAMES[column_index - 1]
-                in {"10日/20日均线状态", "5日/30日均线状态", POSITION_FIELD}
-                and value in {"死叉", "空仓"}
+                and (
+                    (XLSX_FIELDNAMES[column_index - 1]
+                     in {"10日/20日均线状态", "5日/30日均线状态", POSITION_FIELD}
+                     and value in {"死叉", "空仓"})
+                    or (XLSX_FIELDNAMES[column_index - 1] == SIGNAL_FIELD
+                        and ("次日待卖出" in value or "继续空仓" in value))
+                )
             ):
                 cells_xml.append(
                     f'<c r="{cell_ref}" s="3" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
@@ -680,7 +699,8 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
     return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cols>
-    <col min="1" max="{len(XLSX_FIELDNAMES)}" width="14" customWidth="1"/>
+    <col min="1" max="{len(XLSX_FIELDNAMES) - 1}" width="14" customWidth="1"/>
+    <col min="{len(XLSX_FIELDNAMES)}" max="{len(XLSX_FIELDNAMES)}" width="64" customWidth="1"/>
   </cols>
   <sheetData>
     {"".join(rows_xml)}
@@ -720,6 +740,7 @@ def main() -> None:
 
         print(f"Saved {len(rows)} rows to {output_file}")
         print("仓位状态为当日开盘后的实际仓位，收盘信号在下一交易日开盘执行。")
+        print("最右列展示收盘后已触发、次日待买入/待卖出；次日指下一交易日。")
         print("2025年首个交易日期初空仓，2024年行情仅用于预热。")
         print(f"Output date range: {OUTPUT_START_DATE:%Y-%m-%d} to {today:%Y-%m-%d}")
         if rows:
@@ -730,6 +751,7 @@ def main() -> None:
                 f"Adj Close {rows[0]['Adj Close']}, "
                 f"仓位状态 {rows[0][POSITION_FIELD]}"
             )
+            print(f"{SIGNAL_FIELD}：{rows[0][SIGNAL_FIELD]}")
             print(
                 f"下一交易日开盘目标：{rows[0]['_next_open_position']}"
                 + ("（盘中暂沿用当前仓位，待收盘确认）"
