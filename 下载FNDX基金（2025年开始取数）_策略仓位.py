@@ -5,7 +5,7 @@ Output:
     FNDX_open_adj_close_daily.xlsx
 
 Rules:
-    - Output start date: 2025-01-01
+    - Output start date: 2025-01-01 (earlier warm-up rows are never exported)
     - Fetch start date: 2024-11-01 (used only to warm up MA5/MA10/MA20/MA30)
     - End date: automatically detected as today
     - Columns: Date, Open, Adj Open, Close, Adj Close, 复权日收益率,
@@ -52,8 +52,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 SYMBOL = "FNDX"
-FETCH_START_DATE = date(2024, 11, 1)
+# XLSX 从 2025 年开始。此前 61 个自然日仅用于计算年初均线。
 OUTPUT_START_DATE = date(2025, 1, 1)
+FETCH_START_DATE = OUTPUT_START_DATE - timedelta(days=61)
 OUTPUT_FILE_NAME = "FNDX_open_adj_close_daily.xlsx"
 RECENT_INTRADAY_LOOKBACK_DAYS = 14
 REALTIME_LOOKBACK_DAYS = 2
@@ -586,7 +587,9 @@ def add_strategy_position_status(
 
 def write_xlsx(rows: list[dict[str, str]], output_file: Path) -> None:
     sheet_rows = [XLSX_FIELDNAMES] + [
-        [row.get(fieldname, "") for fieldname in XLSX_FIELDNAMES] for row in rows
+        [row.get(fieldname, "") for fieldname in XLSX_FIELDNAMES]
+        for row in rows
+        if date.fromisoformat(row["Date"]) >= OUTPUT_START_DATE
     ]
 
     with zipfile.ZipFile(output_file, "w", compression=zipfile.ZIP_DEFLATED) as archive:
