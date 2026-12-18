@@ -5,7 +5,9 @@ Output:
     VTV_open_adj_close_daily.xlsx
 
 The output contains Date, Open, Adj Open, Close, Adj Close, 复权日收益率,
-and a final "仓位状态" column (持仓 / 空仓). The moving-average status
+and "仓位状态" (持仓 / 空仓) and "收盘后交易状态" columns.
+The latter shows close-confirmed orders pending execution at the next session's
+open, including "收盘后已触发、次日待买入". The moving-average status
 remains internal to the strategy and is not exported. DIA and VOO daily data are fetched internally
 because Strategy 7A uses all three ETFs to determine VTV's position.
 
@@ -56,6 +58,7 @@ REALTIME_LOOKBACK_DAYS = 2
 GAP_INTERVAL = "1h"
 REALTIME_INTERVAL = "1m"
 POSITION_FIELD = "仓位状态"
+SIGNAL_FIELD = "收盘后交易状态"
 XLSX_FIELDNAMES = [
     "Date",
     "Open",
@@ -64,6 +67,7 @@ XLSX_FIELDNAMES = [
     "Adj Close",
     "复权日收益率",
     POSITION_FIELD,
+    SIGNAL_FIELD,
 ]
 
 
@@ -432,6 +436,8 @@ def add_strategy_position_status(
     Signals are checked at a completed session's close and are executed at the
     next available VTV session's open. A live intraday VTV row receives the
     already-effective position state but is not used to generate a new signal.
+    SIGNAL_FIELD describes the close-confirmed order, with 次日 meaning the
+    next trading session, rather than the next calendar day.
     """
     vtv_ascending = sorted(vtv_rows, key=lambda row: row["Date"])
     dia_by_date = {row["Date"]: row for row in dia_rows}
@@ -462,9 +468,20 @@ def add_strategy_position_status(
     waiting_end_index: int | None = None
     pending_action: tuple[str, str] | None = None  # (BUY/SELL, gain/ma/drop)
 
+    def queue_action(action: str, mode: str) -> None:
+        nonlocal pending_action
+        pending_action = (action, mode)
+        if vtv[POSITION_FIELD] != "待核对":
+            vtv[SIGNAL_FIELD] = (
+                "收盘后已触发、次日待买入"
+                if action == "BUY"
+                else "收盘后已触发、次日待卖出"
+            )
+
     for index, vtv in enumerate(vtv_ascending):
         if vtv["Date"] < STRATEGY_START_DATE.isoformat():
             vtv[POSITION_FIELD] = "预热"
+            vtv[SIGNAL_FIELD] = "预热"
             continue
         # Execute the previous completed day's close signal at today's open.
         if pending_action is not None:
@@ -496,10 +513,17 @@ def add_strategy_position_status(
             else ("持仓" if holding else "空仓")
         )
 
+        vtv[SIGNAL_FIELD] = (
+            "待核对" if vtv[POSITION_FIELD] == "待核对"
+            else ("持仓，未触发卖出" if holding else "空仓，未触发买入")
+        )
+
         # No close-confirmed strategy signal may be generated from a partial
         # live bar or from a date missing DIA/VOO confirmation data.
         day = vtv["Date"]
         if vtv.get("_is_completed", "1") != "1":
+            if vtv[POSITION_FIELD] != "待核对":
+                vtv[SIGNAL_FIELD] = "未收盘，待收盘确认"
             continue
         missing = []
         for symbol, source in (("DIA", dia_by_date), ("VOO", voo_by_date)):
@@ -508,6 +532,7 @@ def add_strategy_position_status(
         if missing:
             warn(day, "缺少已收盘数据：" + "、".join(missing) + "；当天及后续仓位待核对，请补齐后重新运行。")
             vtv[POSITION_FIELD] = "待核对"
+            vtv[SIGNAL_FIELD] = "待核对"
             continue
 
         dia = dia_by_date[day]
@@ -520,6 +545,7 @@ def add_strategy_position_status(
                 or not vtv.get("_adj_ma20_raw")):
             warn(day, "均线或涨跌幅数据不足；当天及后续仓位待核对，请检查预热和行情完整性。")
             vtv[POSITION_FIELD] = "待核对"
+            vtv[SIGNAL_FIELD] = "待核对"
             continue
         dia_return = _daily_return(dia)
         vtv_return = _daily_return(vtv)
@@ -552,7 +578,7 @@ def add_strategy_position_status(
             )
             if in_protection:
                 if sharp_drop:
-                    pending_action = ("SELL", "drop")
+                    queue_action("SELL", "drop")
                 continue
 
             current_ma20 = vtv.get("_adj_ma20_raw", "")
@@ -567,9 +593,9 @@ def add_strategy_position_status(
                 and round(float(current_ma20) - float(previous_ma20), 10) < 0
             )
             if sharp_drop and ma20_falling:
-                pending_action = ("SELL", "drop")
+                queue_action("SELL", "drop")
             elif vtv_death or (dia_death and voo_death):
-                pending_action = ("SELL", "ma")
+                queue_action("SELL", "ma")
             continue
 
         # Flat after a decline-based sale: during the six-session wait only a
@@ -578,22 +604,22 @@ def add_strategy_position_status(
         if waiting_after_drop:
             if index <= (waiting_end_index if waiting_end_index is not None else -1):
                 if gain_buy:
-                    pending_action = ("BUY", "gain")
+                    queue_action("BUY", "gain")
             else:
                 recovery_ma_buy = vtv_golden and (dia_golden or voo_golden)
                 if recovery_ma_buy:
-                    pending_action = ("BUY", "ma")
+                    queue_action("BUY", "ma")
                 elif gain_buy:
-                    pending_action = ("BUY", "gain")
+                    queue_action("BUY", "gain")
             continue
 
         # Ordinary flat state (including after a moving-average sale): all
         # three golden crosses buy; gain entry is the alternative.
         ordinary_ma_buy = dia_golden and voo_golden and vtv_golden
         if ordinary_ma_buy:
-            pending_action = ("BUY", "ma")
+            queue_action("BUY", "ma")
         elif gain_buy:
-            pending_action = ("BUY", "gain")
+            queue_action("BUY", "gain")
 
     return sorted(vtv_ascending, key=lambda row: row["Date"], reverse=True)
 
@@ -744,10 +770,12 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
                 )
         rows_xml.append(f'<row r="{row_number}">{"".join(cells_xml)}</row>')
 
+    signal_column = XLSX_FIELDNAMES.index(SIGNAL_FIELD) + 1
     return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cols>
-    <col min="1" max="{len(XLSX_FIELDNAMES)}" width="14" customWidth="1"/>
+    <col min="1" max="{signal_column - 1}" width="14" customWidth="1"/>
+    <col min="{signal_column}" max="{signal_column}" width="46" customWidth="1"/>
   </cols>
   <sheetData>
     {"".join(rows_xml)}
@@ -857,6 +885,7 @@ def main() -> None:
         if diagnostics:
             print(f"Warning: {len(diagnostics)} data issues; see 数据提示 sheet. 仓位状态中的待核对不可作为确定的交易结论。", file=sys.stderr)
 
+        print("收盘后交易状态中的次日指下一交易日开盘。")
         print(f"Saved {len(rows)} rows to {output_file}")
         print(f"Output date range: {OUTPUT_START_DATE:%Y-%m-%d} to {today:%Y-%m-%d}")
         if rows:
@@ -865,7 +894,8 @@ def main() -> None:
                 f"Open {rows[0]['Open']}, Adj Open {rows[0]['Adj Open']}, "
                 f"Close {rows[0]['Close']}, "
                 f"Adj Close {rows[0]['Adj Close']}, "
-                f"仓位状态 {rows[0].get(POSITION_FIELD, '')}"
+                f"仓位状态 {rows[0].get(POSITION_FIELD, '')}, "
+                f"收盘后交易状态 {rows[0].get(SIGNAL_FIELD, '')}"
             )
     except PermissionError as exc:
         print(
