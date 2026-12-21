@@ -27,7 +27,7 @@ bars. Genuinely missing confirmation data still produces 待核对.
 Historical signals execute at the next trading day's open. During the regular
 session, VTV, DIA and VOO latest prices are treated as hypothetical closes to
 calculate next-session actions. Intraday actions may change with prices and are labelled 盘中预估.
-Completed close signals are labelled 收盘后已触发. Price cells are numeric.
+Completed close signals show next-session buy/sell actions. Price cells are numeric.
 Downloads retry temporary failures and run concurrently across the three ETFs.
 The workbook is replaced only after a complete temporary XLSX is written.
 """
@@ -536,7 +536,7 @@ def add_strategy_position_status(
         verb = "买入" if action == "BUY" else "卖出"
         if signal_confirmed:
             pending_action = (action, mode)
-            vtv[SIGNAL_FIELD] = f"收盘后已触发，次日待{verb}（{reason}{verb}）"
+            vtv[SIGNAL_FIELD] = f"次日待{verb}（{reason}{verb}）"
         else:
             vtv[SIGNAL_FIELD] = f"盘中预估：若收盘条件维持，次日待{verb}（{reason}{verb}）"
 
@@ -970,7 +970,7 @@ def main() -> None:
             print(f"Warning: {len(diagnostics)} data issues; see 数据提示 sheet. 仓位状态中的待核对不可作为确定的交易结论。", file=sys.stderr)
 
         print("最后一列为VTV策略7A次日操作，次日指下一美股交易日开盘；买卖指令标红。")
-        print("盘中预估会随行情变化；收盘后已触发表示三只ETF均有当日收盘数据。")
+        print("盘中预估会随行情变化；收盘确认后的买卖提示直接显示次日待买入或次日待卖出。")
         print(f"Saved {len(rows)} rows to {output_file}")
         print(f"Output date range: {OUTPUT_START_DATE:%Y-%m-%d} to {today:%Y-%m-%d}")
         if rows:
