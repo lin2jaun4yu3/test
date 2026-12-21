@@ -146,7 +146,7 @@ class ExportTests(unittest.TestCase):
             m.write_xlsx(rows,out)
             w=load_workbook(out);s=w.active
             self.assertEqual(s.max_column,8);self.assertEqual(s.max_row,2)
-            self.assertEqual(s.freeze_panes,'A2');self.assertEqual(s.auto_filter.ref,'A1:H2')
+            self.assertEqual(s.freeze_panes,'A2');self.assertIsNone(s.auto_filter.ref)
             for cell in s[2][1:6]:self.assertIsInstance(cell.value,(int,float))
             self.assertEqual(s['G2'].font.color.rgb,'FFFF0000')
             self.assertEqual(s['H2'].font.color.rgb,'FF996600')
@@ -171,12 +171,12 @@ class ExportTests(unittest.TestCase):
 class MainTests(unittest.TestCase):
     def test_fetches_three_symbols_and_returns_success(self):
         data=scenario(['104.04']);lookup=dict(zip(['FNDX','DIA','VOO'],data))
-        with patch.object(m.sys,'argv',['program','--no-pause']),patch.object(m,'fetch_symbol_rows',side_effect=lambda s,d:lookup[s]) as fetch,patch.object(m,'write_xlsx') as write,redirect_stdout(io.StringIO()):
+        with patch.object(m.sys,'argv',['program']),patch.object(m.sys.stdin,'isatty',return_value=True),patch('builtins.input',side_effect=AssertionError('运行结束不应等待输入')),patch.object(m,'fetch_symbol_rows',side_effect=lambda s,d:lookup[s]) as fetch,patch.object(m,'write_xlsx') as write,redirect_stdout(io.StringIO()):
             self.assertEqual(m.main(),0)
         self.assertEqual({a.args[0] for a in fetch.call_args_list},{'FNDX','DIA','VOO'})
         write.assert_called_once()
     def test_network_error_returns_failure_without_overwriting(self):
-        with patch.object(m.sys,'argv',['program','--no-pause']),patch.object(m,'fetch_symbol_rows',side_effect=RuntimeError('network')),patch.object(m,'write_xlsx') as write,redirect_stderr(io.StringIO()):
+        with patch.object(m.sys,'argv',['program']),patch.object(m.sys.stdin,'isatty',return_value=True),patch('builtins.input',side_effect=AssertionError('运行结束不应等待输入')),patch.object(m,'fetch_symbol_rows',side_effect=RuntimeError('network')),patch.object(m,'write_xlsx') as write,redirect_stderr(io.StringIO()):
             self.assertEqual(m.main(),1)
             write.assert_not_called()
 
@@ -227,7 +227,7 @@ class AdviceTests(unittest.TestCase):
         data=scenario(['104.04'])
         for r in data:r[-1]['_is_completed']='0'
         lookup=dict(zip(['FNDX','DIA','VOO'],data));output=io.StringIO()
-        with patch.object(m.sys,'argv',['program','--no-pause']),patch.object(m,'fetch_symbol_rows',side_effect=lambda s,d:lookup[s]),patch.object(m,'write_xlsx'),redirect_stdout(output):
+        with patch.object(m.sys,'argv',['program']),patch.object(m.sys.stdin,'isatty',return_value=True),patch('builtins.input',side_effect=AssertionError('运行结束不应等待输入')),patch.object(m,'fetch_symbol_rows',side_effect=lambda s,d:lookup[s]),patch.object(m,'write_xlsx'),redirect_stdout(output):
             self.assertEqual(m.main(),0)
         text=output.getvalue()
         self.assertIn('单日版建议',text);self.assertIn('两日版建议',text)

@@ -4,7 +4,8 @@
 XLSX参考RSP：Date、Open、Adj Open、Close、Adj Close、复权日收益率、
 FNDX单日版次日操作、FNDX两日版次日操作。前六列宽16，操作列宽28。
 买卖指令标红，已收盘的继续持仓/继续空仓使用默认字体；盘中无新指令时为棕色提示。
-XLSX不添加批注，冻结表头并支持筛选，价格列为数值。
+XLSX不添加批注，冻结表头，不启用筛选，价格列为数值。
+运行结束后自动退出，不等待按回车；保留--no-pause参数以兼容旧命令。
 2025年首个交易日期初空仓，2024年11月起的数据仅用于预热；
 历史信号于下一交易日开盘执行。盘中将FNDX、DIA、VOO最新可用价
 假设为当日收盘价，直接计算次日操作；操作可随盘中价格变化。
@@ -831,7 +832,6 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
   <sheetData>
     {"".join(rows_xml)}
   </sheetData>
-  <autoFilter ref="A1:H{len(sheet_rows)}"/>
 </worksheet>"""
 
 
@@ -848,13 +848,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-pause",
         action="store_true",
-        help="Exit immediately after running. Useful when called from terminal or scheduler.",
+        help="兼容旧命令行参数；程序默认运行结束后自动退出。",
     )
     return parser.parse_args()
 
 
 def main() -> int:
-    args = parse_args()
+    parse_args()
     output_file = Path(__file__).resolve().with_name(OUTPUT_FILE_NAME)
     exit_code = 0
 
@@ -920,11 +920,6 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         exit_code = 1
 
-    if not args.no_pause and sys.stdin is not None and sys.stdin.isatty():
-        try:
-            input("按回车键退出……")
-        except (EOFError, KeyboardInterrupt):
-            pass
     return exit_code
 
 
