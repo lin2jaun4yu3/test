@@ -5,9 +5,9 @@ Output:
     VTV_open_adj_close_daily.xlsx
 
 The output contains Date, Open, Adj Open, Close, Adj Close, 复权日收益率,
-and "仓位状态" (持仓 / 空仓) and "收盘后交易状态" columns.
-The latter shows close-confirmed orders pending execution at the next session's
-open, including "收盘后已触发、次日待买入". The moving-average status
+and "VTV策略7A次日操作". The original G-column position is internal only.
+The final column follows RSP: 继续持仓 / 继续空仓 or a next-session buy/sell
+with its trigger reason; buy/sell instructions are red. The moving-average status
 remains internal to the strategy and is not exported. DIA and VOO daily data are fetched internally
 because Strategy 7A uses all three ETFs to determine VTV's position.
 
@@ -17,16 +17,19 @@ The visible XLSX data still starts on 2025-01-01.
 
 Revision: threshold comparisons use 12 decimal places of fractional returns.
 Missing confirmation data marks subsequent positions as 待核对 and is listed
-in a 数据提示 worksheet. The XLSX follows the supplied VIG workbook formatting: Calibri 11 pt,
-left/center alignment, plain headers, width 14, red flat/uncertain states.
+in a 数据提示 worksheet. The XLSX uses Calibri 11 pt, left/center alignment,
+plain headers, and a wider final action column.
 
 Close detection uses the current exchange-local clock, not the last trade
 timestamp. DIA and VOO also recover recent missing daily records from hourly
 bars. Genuinely missing confirmation data still produces 待核对.
 
-Signals are confirmed at each completed daily close and executed at the next
-trading day's open. A live intraday VTV row is shown with the effective position
-state but is not used to trigger a new signal.
+Historical signals execute at the next trading day's open. During the regular
+session, VTV, DIA and VOO latest prices are treated as hypothetical closes to
+calculate next-session actions. Intraday actions may change with prices and are labelled 盘中预估.
+Completed close signals are labelled 收盘后已触发. Price cells are numeric.
+Downloads retry temporary failures and run concurrently across the three ETFs.
+The workbook is replaced only after a complete temporary XLSX is written.
 """
 
 from __future__ import annotations
@@ -34,11 +37,18 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import socket
+import tempfile
+import time as time_module
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import urllib.parse
+import urllib.error
 import urllib.request
 import zipfile
 from datetime import date, datetime, time, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -57,8 +67,10 @@ RECENT_INTRADAY_LOOKBACK_DAYS = 14
 REALTIME_LOOKBACK_DAYS = 2
 GAP_INTERVAL = "1h"
 REALTIME_INTERVAL = "1m"
+REQUEST_ATTEMPTS = 3
+REQUEST_TIMEOUT = 30
 POSITION_FIELD = "仓位状态"
-SIGNAL_FIELD = "收盘后交易状态"
+SIGNAL_FIELD = "VTV策略7A次日操作"
 XLSX_FIELDNAMES = [
     "Date",
     "Open",
@@ -66,7 +78,6 @@ XLSX_FIELDNAMES = [
     "Close",
     "Adj Close",
     "复权日收益率",
-    POSITION_FIELD,
     SIGNAL_FIELD,
 ]
 
@@ -99,8 +110,45 @@ def fetch_yahoo_chart(
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?{params}"
 
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.loads(response.read().decode("utf-8"))
+    for attempt in range(REQUEST_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in {429, 500, 502, 503, 504} or attempt == REQUEST_ATTEMPTS - 1:
+                raise
+            retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                try:
+                    retry_time = parsedate_to_datetime(retry_after)
+                    if retry_time.tzinfo is None:
+                        retry_time = retry_time.replace(tzinfo=timezone.utc)
+                    delay = (retry_time - datetime.now(timezone.utc)).total_seconds()
+                except (ValueError, TypeError, OverflowError):
+                    delay = 2 ** attempt
+            # A long server-directed wait is reported to the caller for a later run.
+            if not math.isfinite(delay) or delay > 60:
+                raise
+            delay = max(delay, 2 ** attempt)
+        except urllib.error.URLError as exc:
+            reason = str(exc.reason)
+            if "Tunnel connection failed: 403" in reason:
+                raise urllib.error.URLError(
+                    f"{symbol} 的 Yahoo 请求被代理拒绝（403），请检查代理对 "
+                    "query1.finance.yahoo.com 的访问设置。"
+                ) from exc
+            if attempt == REQUEST_ATTEMPTS - 1:
+                raise
+            delay = 2 ** attempt
+        except (TimeoutError, socket.timeout):
+            if attempt == REQUEST_ATTEMPTS - 1:
+                raise
+            delay = 2 ** attempt
+        print(f"Warning: {symbol} {interval} 暂时获取失败，{delay:g}秒后重试。", file=sys.stderr)
+        time_module.sleep(delay)
+    raise RuntimeError(f"{symbol} download did not complete")
 
 
 def build_rows(
@@ -188,11 +236,14 @@ def build_rows(
         adjusted_close = adjclose[index] if index < len(adjclose) else None
         close = closes[index] if index < len(closes) else None
         adj_close_price = adjusted_close if adjusted_close is not None else close
-        if not session_completed(trade_date):
+        if not session_completed(trade_date) and not (
+            latest_session_in_progress and trade_date == latest_market_date
+        ):
             continue
         if open_price is None or close is None or adj_close_price is None:
             continue
-        if close == 0:
+        if not all(math.isfinite(float(value)) and float(value) > 0
+                   for value in (open_price, close, adj_close_price)):
             continue
 
         adj_open_price = open_price * adj_close_price / close
@@ -209,7 +260,7 @@ def build_rows(
                 "Close": f"{close:.2f}",
                 "Adj Close": f"{adj_close_price:.2f}",
                 "_adj_close_raw": repr(float(adj_close_price)),
-                "_is_completed": "1",
+                "_is_completed": "1" if session_completed(trade_date) else "0",
             }
         )
 
@@ -242,8 +293,9 @@ def build_rows(
             )
 
     # During the regular session, append the current trading day's first Open
-    # and latest Close from Yahoo's 1-minute data. Each run refreshes this row
-    # and recalculates the daily return and moving-average fields.
+    # and latest Close from Yahoo's 1-minute data. Keep the current daily
+    # snapshot if minute data is unavailable. Recalculate next-session actions
+    # using the latest available prices as hypothetical closing prices.
     if (
         realtime_payload is not None
         and latest_market_date is not None
@@ -313,6 +365,10 @@ def aggregate_intraday_rows(
         if (
             open_price is None
             or close is None
+            or not math.isfinite(float(open_price))
+            or not math.isfinite(float(close))
+            or float(open_price) <= 0
+            or float(close) <= 0
             or trade_date < FETCH_START_DATE
             or trade_date > end_date
         ):
@@ -418,7 +474,10 @@ def add_adjusted_ma_status(rows: list[dict[str, str]]) -> list[dict[str, str]]:
 
 def _daily_return(row: dict[str, str]) -> float | None:
     value = row.get("_daily_return", "")
-    return round(float(value), 12) if value not in (None, "") else None
+    if value in (None, ""):
+        return None
+    number = float(value)
+    return round(number, 12) if math.isfinite(number) else None
 
 
 def _is_golden(row: dict[str, str], field: str) -> bool:
@@ -433,12 +492,14 @@ def add_strategy_position_status(
 ) -> list[dict[str, str]]:
     """Add the Strategy 7A actual position state to each VTV trading date.
 
-    Signals are checked at a completed session's close and are executed at the
-    next available VTV session's open. A live intraday VTV row receives the
-    already-effective position state but is not used to generate a new signal.
-    SIGNAL_FIELD describes the close-confirmed order, with 次日 meaning the
-    next trading session, rather than the next calendar day.
+    Historical signals use completed closes and execute at the next open.
+    The latest live row treats VTV, DIA and VOO prices as hypothetical closes
+    to generate a next-session action without changing today's actual position.
     """
+    for symbol, rows in (("VTV", vtv_rows), ("DIA", dia_rows), ("VOO", voo_rows)):
+        days = [row["Date"] for row in rows]
+        if len(days) != len(set(days)):
+            raise ValueError(f"{symbol} 行情存在重复交易日，请重新下载。")
     vtv_ascending = sorted(vtv_rows, key=lambda row: row["Date"])
     dia_by_date = {row["Date"]: row for row in dia_rows}
     voo_by_date = {row["Date"]: row for row in voo_rows}
@@ -455,8 +516,7 @@ def add_strategy_position_status(
     # A missing VTV session also invalidates subsequent session counts.
     benchmark_dates = {
         row["Date"] for row in dia_rows + voo_rows
-        if row.get("_is_completed", "1") == "1"
-        and row["Date"] >= STRATEGY_START_DATE.isoformat()
+        if row["Date"] >= STRATEGY_START_DATE.isoformat()
     }
     for day in sorted(benchmark_dates - set(vtv_by_date)):
         warn(day, "缺少VTV交易日数据，后续仓位标记为待核对，请补齐数据后重新运行。")
@@ -470,13 +530,15 @@ def add_strategy_position_status(
 
     def queue_action(action: str, mode: str) -> None:
         nonlocal pending_action
-        pending_action = (action, mode)
-        if vtv[POSITION_FIELD] != "待核对":
-            vtv[SIGNAL_FIELD] = (
-                "收盘后已触发、次日待买入"
-                if action == "BUY"
-                else "收盘后已触发、次日待卖出"
-            )
+        if vtv[POSITION_FIELD] == "待核对":
+            return
+        reason = {"ma": "均线", "gain": "涨幅", "drop": "跌幅"}[mode]
+        verb = "买入" if action == "BUY" else "卖出"
+        if signal_confirmed:
+            pending_action = (action, mode)
+            vtv[SIGNAL_FIELD] = f"收盘后已触发，次日待{verb}（{reason}{verb}）"
+        else:
+            vtv[SIGNAL_FIELD] = f"盘中预估：若收盘条件维持，次日待{verb}（{reason}{verb}）"
 
     for index, vtv in enumerate(vtv_ascending):
         if vtv["Date"] < STRATEGY_START_DATE.isoformat():
@@ -515,22 +577,26 @@ def add_strategy_position_status(
 
         vtv[SIGNAL_FIELD] = (
             "待核对" if vtv[POSITION_FIELD] == "待核对"
-            else ("持仓，未触发卖出" if holding else "空仓，未触发买入")
+            else ("继续持仓" if holding else "继续空仓")
         )
 
-        # No close-confirmed strategy signal may be generated from a partial
-        # live bar or from a date missing DIA/VOO confirmation data.
+        # Only the latest live row may use hypothetical closing prices.
+        # Missing same-date benchmark prices still invalidate the result.
         day = vtv["Date"]
-        if vtv.get("_is_completed", "1") != "1":
-            if vtv[POSITION_FIELD] != "待核对":
-                vtv[SIGNAL_FIELD] = "未收盘，待收盘确认"
+        if vtv.get("_is_completed", "1") != "1" and day != vtv_ascending[-1]["Date"]:
+            warn(day, "VTV历史中存在未收盘记录，请补齐历史数据。")
+            vtv[POSITION_FIELD] = "待核对"
+            vtv[SIGNAL_FIELD] = "待核对"
             continue
         missing = []
         for symbol, source in (("DIA", dia_by_date), ("VOO", voo_by_date)):
-            if day not in source or source[day].get("_is_completed", "1") != "1":
+            if day not in source or (
+                source[day].get("_is_completed", "1") != "1"
+                and day != vtv_ascending[-1]["Date"]
+            ):
                 missing.append(symbol)
         if missing:
-            warn(day, "缺少已收盘数据：" + "、".join(missing) + "；当天及后续仓位待核对，请补齐后重新运行。")
+            warn(day, "缺少同一交易日行情或历史收盘数据：" + "、".join(missing) + "；当天及后续仓位待核对，请补齐后重新运行。")
             vtv[POSITION_FIELD] = "待核对"
             vtv[SIGNAL_FIELD] = "待核对"
             continue
@@ -547,6 +613,13 @@ def add_strategy_position_status(
             vtv[POSITION_FIELD] = "待核对"
             vtv[SIGNAL_FIELD] = "待核对"
             continue
+        signal_confirmed = all(
+            row.get("_is_completed", "1") == "1" for row in (vtv, dia, voo)
+        )
+        vtv["_signal_confirmed"] = "1" if signal_confirmed else "0"
+        if not signal_confirmed and vtv[POSITION_FIELD] != "待核对":
+            vtv[SIGNAL_FIELD] = f"盘中预估：{vtv[SIGNAL_FIELD]}（待收盘确认）"
+
         dia_return = _daily_return(dia)
         vtv_return = _daily_return(vtv)
 
@@ -641,19 +714,29 @@ def write_xlsx(
         [row.get(fieldname, "") for fieldname in XLSX_FIELDNAMES] for row in rows
     ]
 
+    output_file = Path(output_file)
     has_notes = bool(diagnostics)
-    with zipfile.ZipFile(output_file, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", build_content_types_xml(has_notes))
-        archive.writestr("_rels/.rels", build_root_rels_xml())
-        archive.writestr("xl/workbook.xml", build_workbook_xml(has_notes))
-        archive.writestr("xl/_rels/workbook.xml.rels", build_workbook_rels_xml(has_notes))
-        archive.writestr("xl/styles.xml", build_styles_xml())
-        archive.writestr("xl/worksheets/sheet1.xml", build_sheet_xml(sheet_rows))
-        if has_notes:
-            notes = [["Date", "数据提示"]] + [
-                [item["Date"], item["提示"]] for item in diagnostics
-            ]
-            archive.writestr("xl/worksheets/sheet2.xml", build_notes_xml(notes))
+    with tempfile.NamedTemporaryFile(
+        prefix=f".{output_file.stem}_", suffix=".xlsx",
+        dir=output_file.parent, delete=False,
+    ) as temporary:
+        temporary_file = Path(temporary.name)
+    try:
+        with zipfile.ZipFile(temporary_file, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", build_content_types_xml(has_notes))
+            archive.writestr("_rels/.rels", build_root_rels_xml())
+            archive.writestr("xl/workbook.xml", build_workbook_xml(has_notes))
+            archive.writestr("xl/_rels/workbook.xml.rels", build_workbook_rels_xml(has_notes))
+            archive.writestr("xl/styles.xml", build_styles_xml())
+            archive.writestr("xl/worksheets/sheet1.xml", build_sheet_xml(sheet_rows))
+            if has_notes:
+                notes = [["Date", "数据提示"]] + [
+                    [item["Date"], item["提示"]] for item in diagnostics
+                ]
+                archive.writestr("xl/worksheets/sheet2.xml", build_notes_xml(notes))
+        os.replace(temporary_file, output_file)
+    finally:
+        temporary_file.unlink(missing_ok=True)
 
 
 def build_content_types_xml(has_notes: bool = False) -> str:
@@ -743,7 +826,8 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
             elif (
                 row_number > 1
                 and XLSX_FIELDNAMES[column_index - 1]
-                in {"复权日收益率", "距离10日均线距离", "距离30日均线距离"}
+                in {"Open", "Adj Open", "Close", "Adj Close", "复权日收益率",
+                    "距离10日均线距离", "距离30日均线距离"}
                 and value
             ):
                 cells_xml.append(f'<c r="{cell_ref}" s="2"><v>{float(value):.2f}</v></c>')
@@ -758,6 +842,10 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
                     or (
                         XLSX_FIELDNAMES[column_index - 1] == POSITION_FIELD
                         and value in {"空仓", "待核对"}
+                    )
+                    or (
+                        XLSX_FIELDNAMES[column_index - 1] == SIGNAL_FIELD
+                        and (value == "待核对" or "次日待买入" in value or "次日待卖出" in value)
                     )
                 )
             ):
@@ -774,8 +862,8 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
     return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cols>
-    <col min="1" max="{signal_column - 1}" width="14" customWidth="1"/>
-    <col min="{signal_column}" max="{signal_column}" width="46" customWidth="1"/>
+    <col min="1" max="{signal_column - 1}" width="16" customWidth="1"/>
+    <col min="{signal_column}" max="{signal_column}" width="68" customWidth="1"/>
   </cols>
   <sheetData>
     {"".join(rows_xml)}
@@ -816,8 +904,10 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def fetch_benchmark_rows(symbol: str, end_date: date) -> list[dict[str, str]]:
-    """Fetch benchmark daily history and recover recent missing sessions."""
+def fetch_benchmark_rows(
+    symbol: str, end_date: date, *, now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Fetch benchmark history, repair gaps and refresh the latest live prices."""
     payload = fetch_yahoo_chart(symbol, FETCH_START_DATE, end_date)
     try:
         hourly = fetch_yahoo_chart(
@@ -829,63 +919,58 @@ def fetch_benchmark_rows(symbol: str, end_date: date) -> list[dict[str, str]]:
     except Exception as exc:
         hourly = None
         print(f"Warning: {symbol} recent hourly gap check failed: {exc}", file=sys.stderr)
-    return build_rows(payload, end_date, intraday_payload=hourly)
+    try:
+        minute = fetch_yahoo_chart(
+            symbol,
+            max(FETCH_START_DATE, end_date - timedelta(days=REALTIME_LOOKBACK_DAYS)),
+            end_date,
+            interval=REALTIME_INTERVAL,
+        )
+    except Exception as exc:
+        minute = None
+        print(f"Warning: {symbol} 1-minute realtime update failed: {exc}", file=sys.stderr)
+    return build_rows(
+        payload, end_date, intraday_payload=hourly, realtime_payload=minute, now=now,
+    )
 
 
 def main() -> None:
     args = parse_args()
     output_file = Path(__file__).resolve().with_name(OUTPUT_FILE_NAME)
-    today = date.today()
+    # Use one shared clock for all three ETFs at the US exchange.
+    now = datetime.now(timezone.utc)
+    try:
+        market_tz = ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        market_tz = timezone.utc
+    today = now.astimezone(market_tz).date()
 
     try:
-        payload = fetch_yahoo_chart(SYMBOL, FETCH_START_DATE, today)
-        intraday_start = max(
-            FETCH_START_DATE,
-            today - timedelta(days=RECENT_INTRADAY_LOOKBACK_DAYS),
-        )
-        try:
-            intraday_payload = fetch_yahoo_chart(
-                SYMBOL,
-                intraday_start,
-                today,
-                interval=GAP_INTERVAL,
+        symbols = (SYMBOL, DIA_SYMBOL, VOO_SYMBOL)
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = {
+                symbol: executor.submit(fetch_benchmark_rows, symbol, today, now=now)
+                for symbol in symbols
+            }
+            all_vtv_rows, dia_rows, voo_rows = (
+                futures[symbol].result() for symbol in symbols
             )
-        except Exception as exc:
-            intraday_payload = None
-            print(f"Warning: recent hourly gap check failed: {exc}", file=sys.stderr)
-
-        realtime_start = max(
-            FETCH_START_DATE,
-            today - timedelta(days=REALTIME_LOOKBACK_DAYS),
-        )
-        try:
-            realtime_payload = fetch_yahoo_chart(
-                SYMBOL,
-                realtime_start,
-                today,
-                interval=REALTIME_INTERVAL,
-            )
-        except Exception as exc:
-            realtime_payload = None
-            print(f"Warning: 1-minute realtime update failed: {exc}", file=sys.stderr)
-
-        # DIA and VOO are required by Strategy 7A. Their daily bars are used
-        # only after session completion; VTV keeps its existing live-row update.
-        dia_rows = fetch_benchmark_rows(DIA_SYMBOL, today)
-        voo_rows = fetch_benchmark_rows(VOO_SYMBOL, today)
-
-        all_vtv_rows = build_rows(payload, today, intraday_payload, realtime_payload)
+        if not all_vtv_rows:
+            raise RuntimeError("未获取到VTV有效行情，无法生成策略表。")
         diagnostics: list[dict[str, str]] = []
         all_vtv_rows = add_strategy_position_status(all_vtv_rows, dia_rows, voo_rows, diagnostics)
         rows = [
             row for row in all_vtv_rows
             if date.fromisoformat(row["Date"]) >= OUTPUT_START_DATE
         ]
+        if not rows:
+            raise RuntimeError("未获取到2025年起的有效VTV行情，请检查数据源。")
         write_xlsx(rows, output_file, diagnostics)
         if diagnostics:
             print(f"Warning: {len(diagnostics)} data issues; see 数据提示 sheet. 仓位状态中的待核对不可作为确定的交易结论。", file=sys.stderr)
 
-        print("收盘后交易状态中的次日指下一交易日开盘。")
+        print("最后一列为VTV策略7A次日操作，次日指下一美股交易日开盘；买卖指令标红。")
+        print("盘中预估会随行情变化；收盘后已触发表示三只ETF均有当日收盘数据。")
         print(f"Saved {len(rows)} rows to {output_file}")
         print(f"Output date range: {OUTPUT_START_DATE:%Y-%m-%d} to {today:%Y-%m-%d}")
         if rows:
@@ -895,7 +980,7 @@ def main() -> None:
                 f"Close {rows[0]['Close']}, "
                 f"Adj Close {rows[0]['Adj Close']}, "
                 f"仓位状态 {rows[0].get(POSITION_FIELD, '')}, "
-                f"收盘后交易状态 {rows[0].get(SIGNAL_FIELD, '')}"
+                f"{SIGNAL_FIELD} {rows[0].get(SIGNAL_FIELD, '')}"
             )
     except PermissionError as exc:
         print(
