@@ -62,12 +62,12 @@ class StrategyBTests(unittest.TestCase):
         dia.write_xlsx(list(reversed(a)),file,list(reversed(b)))
         wb=load_workbook(file);ws=wb.active
         self.assertEqual(ws.max_column,9)
-        self.assertEqual([c.value for c in ws[1]][-2:],['方案A仓位','方案B仓位'])
-        self.assertEqual([c.value for c in ws['I']][1:],list(reversed(positions(a,b))))
+        self.assertEqual([c.value for c in ws[1]][-2:],['单日策略次日操作','双日策略次日操作'])
+        self.assertEqual([c.value for c in ws['I']][1:],list(reversed(list(dia.strategy_b_next_actions(a,b).values()))))
         for row in ws.iter_rows(min_row=2,min_col=8,max_col=9):
             for c in row:
                 red=c.font.color is not None and c.font.color.type=='rgb' and c.font.color.rgb=='FFFF0000'
-                self.assertEqual(red,c.value=='空仓')
+                self.assertEqual(red,'次日待买入' in c.value or '次日待卖出' in c.value)
         wb.close()
 
 if __name__=='__main__':unittest.main()
