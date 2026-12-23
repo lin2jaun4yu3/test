@@ -9,21 +9,23 @@ Rules:
     - Fetch start date: 2024-11-01 (only used to warm up MA5/MA10/MA20/MA30)
     - End date: automatically detected as today
     - Columns: Date, Open, Adj Open, Close, Adj Close, 复权日收益率,
-      5日/30日均线状态, 方案A仓位, 方案B仓位
+      5日/30日均线状态, 单日策略次日操作, 双日策略次日操作
     - Sort: Date descending
     - Open: 2 decimal places
     - Adj Open: 2 decimal places
     - Close: 2 decimal places
     - Adj Close: 2 decimal places
-    - 方案A仓位: 当日开盘执行后的“持仓”或“空仓”，“空仓”标红
+    - 最后两列显示单日方案A、双日同向X的次日操作，买卖指令标红
     - 方案A: DIA MA5 > MA30 时均线买入，否则涨幅 > 1.5% 且 <= 4% 时买入
     - 涨幅买入保护6个交易日，第7日收盘恢复死叉卖出，次日开盘执行
     - 无单日跌幅止损，无卖出等待期，均线买入优先且不设保护期
-    - 仅收盘数据产生交易信号，盘中行展示当日开盘后的实际仓位
+    - 仅完整收盘数据产生次日开盘交易信号，盘中行显示待收盘确认
     - 方案B: VOO MA10 > MA30 时均线买入，否则 DIA 连涨两日合计 > 1.5% 且 <= 4% 时买入
     - 方案B: DIA 连跌两日合计 < -1.5% 时优先卖出，保护期内同样有效
     - 方案B涨幅买入保护6日，第7日收盘恢复 VOO 死叉卖出，次日开盘执行
-    - 方案B仓位同样展示当日开盘后的实际仓位，“空仓”标红
+    - 提示包括继续持仓、继续空仓、次日待买入或次日待卖出及触发原因
+    - 仓位仍在内部按次日开盘执行，单日与双日策略分别连续回放
+    - 原始复权收盘价用于判断，显示价格保留2位小数，不用于信号比较
     - VOO 仅提供信号，不作为交易标的；缺失已收盘的对应日数据时报错
     - During market hours, the newest row is refreshed from Yahoo 1-minute bars
     - Recent missing Yahoo daily bars are rebuilt from hourly bars
@@ -55,6 +57,8 @@ GAP_INTERVAL = "1h"
 REALTIME_INTERVAL = "1m"
 POSITION_FIELD = "方案A仓位"
 POSITION_B_FIELD = "方案B仓位"
+ACTION_FIELD = "单日策略次日操作"
+ACTION_B_FIELD = "双日策略次日操作"
 
 
 def to_unix_seconds(day: date) -> int:
@@ -108,6 +112,7 @@ def build_rows(
     end_date: date,
     intraday_payload: dict | None = None,
     realtime_payload: dict | None = None,
+    *, now: datetime | None = None,
 ) -> list[dict[str, str]]:
     chart = payload.get("chart", {})
     if chart.get("error"):
@@ -134,24 +139,31 @@ def build_rows(
     regular_period = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
     regular_session_start = regular_period.get("start")
     regular_session_end = regular_period.get("end")
+    # Last trade may remain at 15:59:59 after the close. Completion follows
+    # the exchange-local clock and regular-session metadata.
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        raise ValueError('now必须包含时区')
+    exchange_now = current_time.astimezone(exchange_tz)
+
+    def session_completed(trade_date: date) -> bool:
+        if trade_date != exchange_now.date():
+            return trade_date < exchange_now.date()
+        if regular_session_end is not None:
+            close_at = datetime.fromtimestamp(regular_session_end, exchange_tz)
+            if close_at.date() == trade_date:
+                return exchange_now >= close_at
+        return exchange_now.time() >= time(16)
+
+    latest_session_completed = bool(latest_market_date and session_completed(latest_market_date))
     latest_session_in_progress = bool(
-        latest_market_time
+        latest_market_date == exchange_now.date() and not latest_session_completed
         and (
-            (
-                regular_session_start is not None
-                and regular_session_end is not None
-                and regular_session_start <= latest_market_time < regular_session_end
-            )
-            or (
-                (regular_session_start is None or regular_session_end is None)
-                and time(9, 30)
-                <= datetime.fromtimestamp(latest_market_time, tz=exchange_tz).time()
-                < time(16, 0)
-            )
+            exchange_now.timestamp() >= regular_session_start
+            if regular_session_start is not None
+            and datetime.fromtimestamp(regular_session_start, exchange_tz).date() == latest_market_date
+            else exchange_now.time() >= time(9, 30)
         )
-    )
-    latest_session_completed = bool(
-        latest_market_time and not latest_session_in_progress
     )
 
     timestamps = data.get("timestamp") or []
@@ -170,7 +182,7 @@ def build_rows(
         adjusted_close = adjclose[index] if index < len(adjclose) else None
         close = closes[index] if index < len(closes) else None
         adj_close_price = adjusted_close if adjusted_close is not None else close
-        if trade_date == latest_market_date and not latest_session_completed:
+        if not session_completed(trade_date):
             continue
         if open_price is None or close is None or adj_close_price is None:
             continue
@@ -190,6 +202,7 @@ def build_rows(
                 "Adj Open": f"{adj_open_price:.2f}",
                 "Close": f"{close:.2f}",
                 "Adj Close": f"{adj_close_price:.2f}",
+                "_adj_close_raw": repr(float(adj_close_price)),
                 "_is_completed": "1",
             }
         )
@@ -199,10 +212,6 @@ def build_rows(
     # completed sessions only, so an in-progress session is never mistaken for
     # a completed daily bar.
     if intraday_payload is not None and rows:
-        latest_daily_date = max(date.fromisoformat(row["Date"]) for row in rows)
-        latest_completed_date = latest_daily_date
-        if latest_session_completed and latest_market_date is not None:
-            latest_completed_date = max(latest_completed_date, latest_market_date)
         known_dates = {date.fromisoformat(row["Date"]) for row in rows}
         hourly_rows = aggregate_intraday_rows(intraday_payload, end_date)
 
@@ -210,20 +219,7 @@ def build_rows(
             if trade_date in known_dates:
                 continue
 
-            # If today's regular session is still in progress, every intraday
-            # date before it is already completed and may safely repair a null
-            # daily bar. The old latest_daily_date cutoff could incorrectly
-            # exclude the immediately preceding completed session.
-            if (
-                latest_session_in_progress
-                and latest_market_date is not None
-                and trade_date >= latest_market_date
-            ):
-                continue
-            if (
-                not latest_session_in_progress
-                and trade_date > latest_completed_date
-            ):
+            if not session_completed(trade_date):
                 continue
 
             factor = nearest_adjustment_factor(trade_date, adjustment_factors)
@@ -236,6 +232,7 @@ def build_rows(
                     "Adj Open": f"{open_price * factor:.2f}",
                     "Close": f"{close:.2f}",
                     "Adj Close": f"{close * factor:.2f}",
+                    "_adj_close_raw": repr(float(close * factor)),
                     "_is_completed": "1",
                 }
             )
@@ -269,6 +266,7 @@ def build_rows(
                     "Adj Open": f"{open_price * factor:.2f}",
                     "Close": f"{close:.2f}",
                     "Adj Close": f"{close * factor:.2f}",
+                    "_adj_close_raw": repr(float(close * factor)),
                     "_is_completed": "0",
                 }
             )
@@ -286,7 +284,7 @@ def aggregate_intraday_rows(
 
     result = chart.get("result") or []
     if not result:
-        return {}
+        return {}, {}
 
     data = result[0]
     timezone_name = data.get("meta", {}).get("exchangeTimezoneName", "UTC")
@@ -353,14 +351,14 @@ def nearest_adjustment_factor(
     return adjustment_factors[nearest_date]
 
 
-def strategy_a_positions(rows: list[dict[str, str]]) -> dict[str, str]:
+def _replay_strategy_a(rows: list[dict[str, str]]) -> tuple[dict[str, str], dict[str, str]]:
     """Replay Strategy A from cash before the first 2025 session.
 
     Warmup rows provide indicators only. Their last completed close can place
     an order for the first output session. Orders execute at the next row's
     open, so a closing signal never changes that same day's displayed position.
-    Values use the same adjusted-close precision as the original export and
-    research input. Decimal comparisons avoid boundary errors at 1.5% and 4%.
+    Raw adjusted-close prices drive signals without display rounding.
+    Fraction comparisons keep threshold and moving-average comparisons exact.
     """
     chronological_rows = sorted(rows, key=lambda item: item["Date"])
     days = [date.fromisoformat(row["Date"]) for row in chronological_rows]
@@ -371,36 +369,40 @@ def strategy_a_positions(rows: list[dict[str, str]]) -> dict[str, str]:
         len(days),
     )
     if first_output == len(days):
-        return {}
+        return {}, {}
     if first_output == 0:
         raise ValueError("方案A需要2025年以前的行情预热，请保留2024-11-01起的取数。")
 
     holding = False
     pending: str | None = None
     protection_end: int | None = None
-    adjusted_closes: list[Decimal] = []
+    adjusted_closes: list[Fraction] = []
     positions: dict[str, str] = {}
+    actions: dict[str, str] = {}
     for index, row in enumerate(chronological_rows):
         if index >= first_output:
             if pending in ("ma_buy", "gain_buy"):
                 holding = True
                 # Execution day is day 1. Ignore MA exits at closes 1 through 6.
                 protection_end = index + 5 if pending == "gain_buy" else None
-            elif pending == "sell":
+            elif pending in ("ma_sell", "drop_sell"):
                 holding = False
                 protection_end = None
             pending = None
             positions[row["Date"]] = "持仓" if holding else "空仓"
+            actions[row["Date"]] = "继续持仓" if holding else "继续空仓"
 
         if row.get("_is_completed", "1") != "1":
             if index != len(chronological_rows) - 1:
                 raise ValueError("方案A无法计算：未收盘行情后还有其他交易日。")
+            actions[row['Date']] = '待收盘确认（不生成信号）'
             continue
 
-        adjusted_close = Decimal(row["Adj Close"])
+        adjusted_close = Decimal(row.get('_adj_close_raw', row['Adj Close']))
         if not adjusted_close.is_finite() or adjusted_close <= 0:
             raise ValueError(f"方案A无法计算：{row['Date']}复权收盘价无效。")
         previous_close = adjusted_closes[-1] if adjusted_closes else None
+        adjusted_close = Fraction(adjusted_close)
         adjusted_closes.append(adjusted_close)
         if index < first_output - 1:
             continue
@@ -409,27 +411,29 @@ def strategy_a_positions(rows: list[dict[str, str]]) -> dict[str, str]:
 
         golden = sum(adjusted_closes[-5:]) * 6 > sum(adjusted_closes[-30:])
         gain_buy = (
-            previous_close * Decimal("1.015") < adjusted_close
-            <= previous_close * Decimal("1.04")
+            previous_close * Fraction(1015, 1000) < adjusted_close
+            <= previous_close * Fraction(104, 100)
         )
         if holding:
             if (protection_end is None or index > protection_end) and not golden:
-                pending = "sell"
+                pending = "ma_sell"
         elif golden:
             pending = "ma_buy"
         elif gain_buy:
             pending = "gain_buy"
 
-    return positions
+        if row['Date'] in positions:
+            actions[row['Date']] = action_text(pending, holding)
+    return positions, actions
 
 
-def strategy_b_positions(
+def _replay_strategy_b(
     rows: list[dict[str, str]],
     voo_rows: list[dict[str, str]],
-) -> dict[str, str]:
+) -> tuple[dict[str, str], dict[str, str]]:
     """方案B（同向X），信号在收盘确认，次日开盘执行。
 
-    Fraction 对附件/导出所用的复权价格进行精确运算，避免 1.5% 和
+    Fraction 对数据源未四舍五入的复权价格进行精确运算，避免 1.5% 和
     4% 门槛附近的误判。未收盘行仅执行前一日订单，不产生新信号。
     """
     chronological = sorted(rows, key=lambda row: row["Date"])
@@ -443,7 +447,7 @@ def strategy_b_positions(
         (i for i, day in enumerate(days) if day >= OUTPUT_START_DATE), len(days)
     )
     if first_output == len(days):
-        return {}
+        return {}, {}
     if first_output == 0:
         raise ValueError("方案B需要2025年以前的行情预热，请保留2024-11-01起的取数。")
 
@@ -453,26 +457,29 @@ def strategy_b_positions(
     dia_closes: list[Fraction] = []
     voo_closes: list[Fraction] = []
     positions: dict[str, str] = {}
+    actions: dict[str, str] = {}
     for i, row in enumerate(chronological):
         if i >= first_output:
             if pending in ("ma_buy", "gain_buy"):
                 holding = True
                 protection_end = i + 5 if pending == "gain_buy" else None
-            elif pending == "sell":
+            elif pending in ("ma_sell", "drop_sell"):
                 holding = False
                 protection_end = None
             pending = None
             positions[row["Date"]] = "持仓" if holding else "空仓"
+            actions[row["Date"]] = "继续持仓" if holding else "继续空仓"
 
         if row.get("_is_completed", "1") != "1":
             if i != len(chronological) - 1:
                 raise ValueError("方案B无法计算：未收盘行情后还有其他交易日。")
+            actions[row['Date']] = '待收盘确认（不生成信号）'
             continue
         voo = voo_by_date.get(row["Date"])
         if voo is None or voo.get("_is_completed", "1") != "1":
             raise ValueError(f"方案B无法计算：缺少{row['Date']}的VOO已收盘行情，请重试下载。")
         for symbol, item, closes in (("DIA", row, dia_closes), ("VOO", voo, voo_closes)):
-            value = Decimal(item["Adj Close"])
+            value = Decimal(item.get("_adj_close_raw", item["Adj Close"]))
             if not value.is_finite() or value <= 0:
                 raise ValueError(f"方案B无法计算：{row['Date']}的{symbol}复权收盘价无效。")
             closes.append(Fraction(value))
@@ -494,21 +501,48 @@ def strategy_b_positions(
         )
         if holding:
             if drop_sell:
-                pending = "sell"
+                pending = "drop_sell"
             elif (protection_end is None or i > protection_end) and not golden:
-                pending = "sell"
+                pending = "ma_sell"
         elif golden:
             pending = "ma_buy"
         elif gain_buy:
             pending = "gain_buy"
-    return positions
+        if row['Date'] in positions:
+            actions[row['Date']] = action_text(pending, holding)
+    return positions, actions
+
+
+def action_text(pending: str | None, holding: bool) -> str:
+    return {
+        'ma_buy': '次日待买入（均线买入）',
+        'gain_buy': '次日待买入（涨幅买入）',
+        'ma_sell': '次日待卖出（均线卖出）',
+        'drop_sell': '次日待卖出（跌幅卖出）',
+    }.get(pending, '继续持仓' if holding else '继续空仓')
+
+
+def strategy_a_positions(rows: list[dict[str, str]]) -> dict[str, str]:
+    return _replay_strategy_a(rows)[0]
+
+
+def strategy_b_positions(rows, voo_rows) -> dict[str, str]:
+    return _replay_strategy_b(rows, voo_rows)[0]
+
+
+def strategy_a_next_actions(rows: list[dict[str, str]]) -> dict[str, str]:
+    return _replay_strategy_a(rows)[1]
+
+
+def strategy_b_next_actions(rows, voo_rows) -> dict[str, str]:
+    return _replay_strategy_b(rows, voo_rows)[1]
 
 
 def write_xlsx(
     rows: list[dict[str, str]], output_file: Path, voo_rows: list[dict[str, str]]
 ) -> Path:
-    positions = strategy_a_positions(rows)
-    positions_b = strategy_b_positions(rows, voo_rows)
+    actions = strategy_a_next_actions(rows)
+    actions_b = strategy_b_next_actions(rows, voo_rows)
     workbook = Workbook()
     worksheet = workbook.active
     worksheet.title = "DIA"
@@ -521,8 +555,8 @@ def write_xlsx(
             "Adj Close",
             "复权日收益率",
             "5日/30日均线状态",
-            POSITION_FIELD,
-            POSITION_B_FIELD,
+            ACTION_FIELD,
+            ACTION_B_FIELD,
         ]
     )
 
@@ -532,7 +566,7 @@ def write_xlsx(
     chronological_rows = sorted(rows, key=lambda item: item["Date"])
     adjusted_closes: list[float] = []
     for row in chronological_rows:
-        adjusted_close = float(row["Adj Close"])
+        adjusted_close = float(row.get("_adj_close_raw", row["Adj Close"]))
         previous_adjusted_close = adjusted_closes[-1] if adjusted_closes else None
         return_by_date[row["Date"]] = (
             (adjusted_close / previous_adjusted_close - 1) * 100
@@ -559,7 +593,7 @@ def write_xlsx(
 
     output_rows = [
         row
-        for row in rows
+        for row in sorted(rows, key=lambda item: item["Date"], reverse=True)
         if date.fromisoformat(row["Date"]) >= OUTPUT_START_DATE
     ]
 
@@ -573,8 +607,8 @@ def write_xlsx(
                 float(row["Adj Close"]),
                 return_by_date[row["Date"]],
                 status_by_date[row["Date"]],
-                positions[row["Date"]],
-                positions_b[row["Date"]],
+                actions[row["Date"]],
+                actions_b[row["Date"]],
             ]
         )
         for status_column in (7,):
@@ -583,7 +617,7 @@ def write_xlsx(
                 status_cell.font = Font(color="FFFF0000")
         for column in (8, 9):
             position_cell = worksheet.cell(row=worksheet.max_row, column=column)
-            if position_cell.value == "空仓":
+            if "次日待买入" in position_cell.value or "次日待卖出" in position_cell.value:
                 position_cell.font = Font(color="FFFF0000")
 
     for column_letter in (
@@ -598,6 +632,8 @@ def write_xlsx(
         "I",
     ):
         worksheet.column_dimensions[column_letter].width = 15
+    for column_letter in ("H", "I"):
+        worksheet.column_dimensions[column_letter].width = 36
     for cell in worksheet["A"][1:]:
         cell.number_format = "yyyy-mm-dd"
     for row in worksheet.iter_rows(min_row=2, min_col=2, max_col=5):
@@ -627,7 +663,8 @@ def write_xlsx(
 
 def main() -> None:
     output_file = Path(__file__).resolve().with_name(OUTPUT_FILE_NAME)
-    today = date.today()
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(ZoneInfo("America/New_York")).date()
 
     try:
         payload = fetch_yahoo_chart(SYMBOL, FETCH_START_DATE, today)
@@ -661,7 +698,7 @@ def main() -> None:
             realtime_payload = None
             print(f"Warning: 1-minute realtime update failed: {exc}", file=sys.stderr)
 
-        rows = build_rows(payload, today, intraday_payload, realtime_payload)
+        rows = build_rows(payload, today, intraday_payload, realtime_payload, now=now)
         voo_payload = fetch_yahoo_chart("VOO", FETCH_START_DATE, today)
         try:
             voo_hourly = fetch_yahoo_chart("VOO", intraday_start, today, interval=GAP_INTERVAL)
@@ -670,14 +707,14 @@ def main() -> None:
             print(f"Warning: VOO recent hourly gap check failed: {exc}", file=sys.stderr)
         # B needs completed VOO closes only. A live DIA row uses the prior
         # completed close and does not require a same-day live VOO quote.
-        voo_rows = build_rows(voo_payload, today, intraday_payload=voo_hourly)
+        voo_rows = build_rows(voo_payload, today, intraday_payload=voo_hourly, now=now)
         saved_file = write_xlsx(rows, output_file, voo_rows)
 
         output_count = sum(
             1 for row in rows if date.fromisoformat(row["Date"]) >= OUTPUT_START_DATE
         )
         print(f"Saved {output_count} rows to {saved_file}")
-        print("方案A仓位、方案B仓位均为当日开盘执行后的实际仓位；空仓标红，收盘信号于下一交易日开盘执行。")
+        print("最后两列为单日策略、双日策略次日操作；次日指下一美股交易日开盘，买卖指令标红。")
         print(f"Output date range: {OUTPUT_START_DATE:%Y-%m-%d} to {today:%Y-%m-%d}")
         if rows:
             print(
