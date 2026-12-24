@@ -1,48 +1,42 @@
 #!/usr/bin/env python3
-"""Fetch Yahoo Finance daily prices and adjusted moving-average status for FNDX.
+"""下载FNDX行情，并独立计算单日版、两日版的下一交易日操作。
 
-Output:
-    FNDX_open_adj_close_daily.xlsx
-
-Rules:
-    - Output start date: 2025-01-01
-    - Fetch start date: 2024-11-01 (used only to warm up MA5/MA10/MA20/MA30)
-    - End date: automatically detected as today
-    - Columns: Date, Open, Adj Open, Close, Adj Close, 复权日收益率,
-      10日/20日均线状态, 仓位状态
-    - 仓位状态: 当日开盘后的实际仓位，空仓为红字
-    - 2025年首个交易日期初空仓；DIA/VOO行情仅用于信号
-    - 收盘信号下一开盘执行，盘中行不产生新信号
-    - 距离10日均线距离、距离30日均线距离: Calculated internally but not written to XLSX
-    - Sort: Date descending
-    - Open: 2 decimal places
-    - Adj Open: 2 decimal places
-    - Close: 2 decimal places
-    - Adj Close: 2 decimal places
-    - Adj MA5: 5-day moving average based on Adj Close
-    - Adj MA10: 10-day moving average based on Adj Close
-    - Adj MA20: 20-day moving average based on Adj Close
-    - Adj MA30: 30-day moving average based on Adj Close
-    - 复权日收益率: Daily return based on Adj Close, shown as percentage points without the percent sign
-    - 离开5日/10日均线的距离: (Adj Close / corresponding adjusted MA - 1) * 100,
-      shown as percentage points without the percent sign
-    - 10日/20日均线状态: Golden cross state when Adj MA10 > Adj MA20, death cross state otherwise
-    - 距离10日均线距离: (Adj Close / Adj MA10 - 1) * 100, shown with 2 decimal places
-    - 距离30日均线距离: (Adj Close / Adj MA30 - 1) * 100, shown with 2 decimal places
-    - 5日/30日均线状态: Golden cross state when Adj MA5 > Adj MA30, death cross state otherwise
-    - During market hours, the newest row is refreshed from Yahoo 1-minute bars
-    - Recent missing Yahoo daily bars are rebuilt from hourly bars
+XLSX参考RSP：Date、Open、Adj Open、Close、Adj Close、复权日收益率、
+FNDX单日版次日操作、FNDX两日版次日操作。前六列宽16，操作列宽28。
+买卖指令标红，已收盘的继续持仓/继续空仓使用默认字体；盘中无新指令时为棕色提示。
+XLSX不添加批注，冻结表头，不启用筛选，价格列为数值。
+运行结束后自动退出，不等待按回车；保留--no-pause参数以兼容旧命令。
+2025年首个交易日期初空仓，2024年11月起的数据仅用于预热；
+历史信号于下一交易日开盘执行。盘中将FNDX、DIA、VOO最新可用价
+假设为当日收盘价，直接计算次日操作；操作可随盘中价格变化。
+单日版依据上传的《FNDX单日版_策略(1).txt》；两日版依据
+《FNDX两日版_策略(1).txt》，仅检查FNDX两日涨跌幅。
+两日版均线：FNDX 5/30日，DIA 5/30日，VOO 10/20日；
+多数确认：三只ETF至少两只金叉。两日涨跌幅按已确认的策略文本，
+采用相邻两个交易日涨跌幅直接相加，允许一涨一跌。
+盘中操作明确显示“盘中建议”和“待收盘确认”，并提供条件不变时的下一开盘建议。
+三只ETF并发下载；网络暂时错误自动重试；XLSX使用临时文件原子替换。
+保护期、等待期均从成交日起计6个交易日，不因跨年重置。
+脚本回放全历史重建状态，不追踪用户实际成交。不计算回测净收益或手续费。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import socket
 import sys
+import tempfile
+import time as clock
 import urllib.parse
+import urllib.error
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -50,14 +44,28 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 SYMBOL = "FNDX"
-FETCH_START_DATE = date(2024, 11, 1)
+# XLSX 从 2025 年开始。此前 61 个自然日仅用于计算年初均线。
 OUTPUT_START_DATE = date(2025, 1, 1)
+FETCH_START_DATE = OUTPUT_START_DATE - timedelta(days=61)
 OUTPUT_FILE_NAME = "FNDX_open_adj_close_daily.xlsx"
 RECENT_INTRADAY_LOOKBACK_DAYS = 14
 REALTIME_LOOKBACK_DAYS = 2
 GAP_INTERVAL = "1h"
 REALTIME_INTERVAL = "1m"
 POSITION_FIELD = "仓位状态"
+SIGNAL_FIELD = "收盘信号与次日操作"  # 内部单策略引擎使用
+SINGLE_ACTION_FIELD = "FNDX单日版次日操作"
+TWO_DAY_ACTION_FIELD = "FNDX两日版次日操作"
+REQUEST_TIMEOUT = 20
+REQUEST_ATTEMPTS = 3
+PREVIEW_PREFIX = "盘中建议　"
+PREVIEW_SUFFIX = "（待收盘确认）"
+SIGNAL_DESCRIPTIONS = {
+    "BUY_MA": "次日待买入（均线买入）",
+    "BUY_GAIN": "次日待买入（涨幅买入）",
+    "SELL_MA": "次日待卖出（均线卖出）",
+    "SELL_DROP": "次日待卖出（跌幅卖出）",
+}
 XLSX_FIELDNAMES = [
     "Date",
     "Open",
@@ -65,8 +73,8 @@ XLSX_FIELDNAMES = [
     "Close",
     "Adj Close",
     "复权日收益率",
-    "10日/20日均线状态",
-    POSITION_FIELD,
+    SINGLE_ACTION_FIELD,
+    TWO_DAY_ACTION_FIELD,
 ]
 
 
@@ -98,8 +106,39 @@ def fetch_yahoo_chart(
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?{params}"
 
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.loads(response.read().decode("utf-8"))
+    for attempt in range(REQUEST_ATTEMPTS):
+        delay = min(2 ** attempt, 8)
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            chart = payload.get("chart", {})
+            if chart.get("error") or not chart.get("result"):
+                raise RuntimeError(f"{symbol} {interval}行情返回错误：{chart.get('error') or '没有数据'}")
+            return payload
+        except urllib.error.HTTPError as exc:
+            retryable = exc.code in {408, 429, 500, 502, 503, 504}
+            retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+            if retry_after.isdigit():
+                delay = min(int(retry_after), 8)
+            if not retryable or attempt + 1 == REQUEST_ATTEMPTS:
+                raise RuntimeError(f"{symbol} {interval}下载失败，HTTP {exc.code}。") from exc
+        except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+            if attempt + 1 == REQUEST_ATTEMPTS:
+                raise RuntimeError(f"{symbol} {interval}下载失败，已尝试{REQUEST_ATTEMPTS}次：{exc}") from exc
+        print(f"Warning: {symbol} {interval}网络暂时不可用，{delay}秒后重试。", file=sys.stderr)
+        clock.sleep(delay)
+    raise RuntimeError(f"{symbol} {interval}下载失败。")
+
+
+def exchange_timezone(meta: dict) -> ZoneInfo:
+    """缺失时区库时提供明确提示，避免将美股收盘时间误当成UTC时间。"""
+    name = meta.get("exchangeTimezoneName") or "America/New_York"
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError as exc:
+        raise RuntimeError(
+            f"无法读取交易所时区{name}，请运行 python -m pip install tzdata 后重试。"
+        ) from exc
 
 
 def build_rows(
@@ -120,11 +159,7 @@ def build_rows(
 
     data = result[0]
     meta = data.get("meta", {})
-    timezone_name = meta.get("exchangeTimezoneName", "UTC")
-    try:
-        exchange_tz = ZoneInfo(timezone_name)
-    except ZoneInfoNotFoundError:
-        exchange_tz = timezone.utc
+    exchange_tz = exchange_timezone(meta)
 
     latest_market_time = meta.get("regularMarketTime")
     latest_market_date = (
@@ -184,8 +219,6 @@ def build_rows(
         adjusted_close = adjclose[index] if index < len(adjclose) else None
         close = closes[index] if index < len(closes) else None
         adj_close_price = adjusted_close if adjusted_close is not None else close
-        if trade_date == latest_market_date and not latest_session_completed:
-            continue
         if open_price is None or close is None or adj_close_price is None:
             continue
         if close == 0:
@@ -221,7 +254,12 @@ def build_rows(
         hourly_rows = aggregate_intraday_rows(intraday_payload, end_date)
 
         for trade_date, hourly_row in sorted(hourly_rows.items()):
-            if trade_date in known_dates or trade_date > latest_completed_date:
+            if trade_date in known_dates:
+                continue
+            if latest_session_in_progress and latest_market_date is not None:
+                if trade_date >= latest_market_date:
+                    continue
+            elif trade_date > latest_completed_date:
                 continue
 
             factor = nearest_adjustment_factor(trade_date, adjustment_factors)
@@ -239,8 +277,9 @@ def build_rows(
             )
 
     # During the regular session, append the current trading day's first Open
-    # and latest Close from Yahoo's 1-minute data. Each run refreshes this row
-    # and recalculates the daily return and moving-average fields.
+    # and latest Close from Yahoo's 1-minute data. Keep the current daily
+    # snapshot as fallback if minute data is unavailable. Both strategies use
+    # the current prices as hypothetical closing prices for next-session actions.
     if (
         realtime_payload is not None
         and latest_market_date is not None
@@ -302,11 +341,7 @@ def aggregate_intraday_rows(
         return {}
 
     data = result[0]
-    timezone_name = data.get("meta", {}).get("exchangeTimezoneName", "UTC")
-    try:
-        exchange_tz = ZoneInfo(timezone_name)
-    except ZoneInfoNotFoundError:
-        exchange_tz = timezone.utc
+    exchange_tz = exchange_timezone(data.get("meta", {}))
 
     timestamps = data.get("timestamp") or []
     quote = (data.get("indicators", {}).get("quote") or [{}])[0]
@@ -433,7 +468,7 @@ def moving_average(values: list[Decimal], end_index: int, window: int) -> Decima
 
 
 def fetch_symbol_rows(symbol: str, today: date) -> list[dict[str, str]]:
-    """三只ETF均补查小时线；仅FNDX更新盘中行。预热行留给策略使用。"""
+    """三只ETF均补查小时线、刷新分钟行情，预热行留给策略使用。"""
     daily = fetch_yahoo_chart(symbol, FETCH_START_DATE, today)
     start = max(FETCH_START_DATE, today - timedelta(days=RECENT_INTRADAY_LOOKBACK_DAYS))
     try:
@@ -442,26 +477,25 @@ def fetch_symbol_rows(symbol: str, today: date) -> list[dict[str, str]]:
         hourly = None
         print(f"Warning: {symbol} hourly gap check failed: {exc}", file=sys.stderr)
     minute = None
-    if symbol == SYMBOL:
-        start = max(FETCH_START_DATE, today - timedelta(days=REALTIME_LOOKBACK_DAYS))
-        try:
-            minute = fetch_yahoo_chart(symbol, start, today, REALTIME_INTERVAL)
-        except Exception as exc:
-            print(f"Warning: {symbol} realtime update failed: {exc}", file=sys.stderr)
+    start = max(FETCH_START_DATE, today - timedelta(days=REALTIME_LOOKBACK_DAYS))
+    try:
+        minute = fetch_yahoo_chart(symbol, start, today, REALTIME_INTERVAL)
+    except Exception as exc:
+        print(f"Warning: {symbol} realtime update failed: {exc}", file=sys.stderr)
     return build_rows(daily, today, hourly, minute, include_warmup=True)
 
 
-def add_strategy_position_status(
-    fndx_rows: list[dict[str, str]],
-    dia_rows: list[dict[str, str]],
-    voo_rows: list[dict[str, str]],
-) -> list[dict[str, str]]:
-    """从2025年首个交易日期初空仓开始，输出当日开盘后的实际仓位。
+@dataclass
+class PreparedMarket:
+    sources: dict[str, dict[str, dict[str, str]]]
+    dates: list[str]
+    prices: dict[str, list[Fraction]]
+    indices: dict[str, int]
+    prefixes: dict[str, list[Fraction]]
 
-    保护/等待期成交日为第1日，至第6日收盘仍有效。收盘产生的
-    指令只在下一行开盘生效。盘中行沿用已执行仓位，不产生新指令。
-    仅使用未先行舍入的复权价格判断门槛和均线。
-    """
+
+def prepare_market(fndx_rows, dia_rows, voo_rows) -> PreparedMarket:
+    """只验证与对齐一次行情，保留精确比值和累计和供两套状态机共用。"""
     sources = {}
     for symbol, records in (("FNDX", fndx_rows), ("DIA", dia_rows), ("VOO", voo_rows)):
         ordered = sorted((dict(r) for r in records), key=lambda r: r["Date"])
@@ -482,24 +516,54 @@ def add_strategy_position_status(
                 raise RuntimeError(f"{symbol}复权收盘价必须是正的有限数值。")
         sources[symbol] = {r["Date"]: r for r in ordered}
 
-    completed = {
-        symbol: {day for day, row in records.items()
-                 if row.get("_is_completed", "1") == "1"}
+    available = {
+        symbol: set(records)
         for symbol, records in sources.items()
     }
-    required = set.union(*completed.values())
-    for symbol, days in completed.items():
+    required = set.union(*available.values())
+    for symbol, days in available.items():
         missing = sorted(required - days)
         if missing:
-            raise RuntimeError(f"{symbol}缺少已收盘行情 {missing[0]}，请补齐三只ETF后重试。")
+            raise RuntimeError(f"{symbol}缺少同一交易日行情 {missing[0]}，请补齐三只ETF后重试。")
 
     dates = sorted(required)
     prices = {
-        symbol: [Decimal(records[day].get("_adj_close_raw", records[day]["Adj Close"]))
+        symbol: [Fraction(Decimal(records[day].get("_adj_close_raw", records[day]["Adj Close"])))
                  for day in dates]
         for symbol, records in sources.items()
     }
+    for day in dates:
+        if any(sources[symbol][day].get("_is_completed", "1") != "1" for symbol in sources):
+            for symbol in sources:
+                sources[symbol][day]["_is_completed"] = "0"
     indices = {day: i for i, day in enumerate(dates)}
+    prefixes = {}
+    for symbol, values in prices.items():
+        cumulative = [Fraction(0)]
+        for value in values:
+            cumulative.append(cumulative[-1] + value)
+        prefixes[symbol] = cumulative
+    return PreparedMarket(sources, dates, prices, indices, prefixes)
+
+
+
+def calculate_strategy_status(
+    fndx_rows: list[dict[str, str]],
+    dia_rows: list[dict[str, str]],
+    voo_rows: list[dict[str, str]],
+    *,
+    two_day: bool = False,
+) -> list[dict[str, str]]:
+    return replay_strategy(prepare_market(fndx_rows, dia_rows, voo_rows), two_day=two_day)
+
+
+def replay_strategy(market: PreparedMarket, *, two_day: bool = False) -> list[dict[str, str]]:
+    """独立回放仓位，成交日为保护/等待期第1日，第7日收盘恢复均线判断。
+
+    最新盘中行仅推演次日指令，当前实际仓位仍由前一交易日指令决定。
+    每次下载均从完整历史重建状态，盘中推演不会写回历史成交。
+    """
+    sources, prices, indices = market.sources, market.prices, market.indices
     holding = False
     pending = ""
     protected_until = waiting_until = -1
@@ -507,8 +571,8 @@ def add_strategy_position_status(
     result = []
 
     def golden(symbol: str, i: int, short: int, long: int) -> bool:
-        p = prices[symbol]
-        return sum(p[i-short+1:i+1]) * long > sum(p[i-long+1:i+1]) * short
+        p = market.prefixes[symbol]
+        return (p[i+1] - p[i-short+1]) * long > (p[i+1] - p[i-long+1]) * short
 
     def above(symbol: str, i: int, bp: int) -> bool:
         p = prices[symbol]
@@ -521,7 +585,7 @@ def add_strategy_position_status(
     for day in sorted(sources["FNDX"]):
         if day < OUTPUT_START_DATE.isoformat():
             continue
-        row = sources["FNDX"][day]
+        row = dict(sources["FNDX"][day])
         session = len(result)
         if pending:
             holding = pending.startswith("BUY")
@@ -536,51 +600,113 @@ def add_strategy_position_status(
             pending = ""
         row[POSITION_FIELD] = "持仓" if holding else "空仓"
         row["_next_open_position"] = row[POSITION_FIELD]
+        row[SIGNAL_FIELD] = "继续" + row[POSITION_FIELD]
         result.append(row)
-        if row.get("_is_completed", "1") != "1":
-            continue
         i = indices[day]
         if i < 29:
             raise RuntimeError(f"{day}均线预热不足，需要至少30个共同交易日。")
-        f = golden("FNDX", i, 10, 20)
+        f = golden("FNDX", i, 5, 30) if two_day else golden("FNDX", i, 10, 20)
         d = golden("DIA", i, 5, 30)
         v = golden("VOO", i, 10, 20)
-        gain = (above("DIA", i, 200) or above("FNDX", i, 150)) and not (
-            above("DIA", i, 400) or above("FNDX", i, 400))
-        drop = below("DIA", i, 200) or below("FNDX", i, 175)
+        if two_day:
+            p = prices["FNDX"]
+            # 按已确认文本直接相加，使用精确分数比较门槛，不先舍入。
+            two_day_return = p[i] / p[i-1] - 1 + p[i-1] / p[i-2] - 1
+            gain = Fraction(150, 10000) < two_day_return <= Fraction(400, 10000)
+            drop = two_day_return < -Fraction(175, 10000)
+        else:
+            gain = (above("DIA", i, 200) or above("FNDX", i, 150)) and not (
+                above("DIA", i, 400) or above("FNDX", i, 400))
+            drop = below("DIA", i, 200) or below("FNDX", i, 175)
         falling = prices["FNDX"][i] < prices["FNDX"][i-20]
         if holding:
             protected = session <= protected_until
             if drop and (protected or falling):
                 pending = "SELL_DROP"
-            elif not protected and (not f or not (d or v)):
+            elif not protected and (
+                (int(f) + int(d) + int(v) < 2) if two_day else (not f or not (d or v))
+            ):
                 pending = "SELL_MA"
         else:
             waiting = after_drop and session <= waiting_until
-            trend = f and ((d or v) if after_drop else (d and v))
+            trend = (int(f) + int(d) + int(v) >= 2) if two_day else (
+                f and ((d or v) if after_drop else (d and v))
+            )
             if not waiting and trend:
                 pending = "BUY_MA"
             elif gain:
                 pending = "BUY_GAIN"
         if pending:
             row["_next_open_position"] = "持仓" if pending.startswith("BUY") else "空仓"
+            row[SIGNAL_FIELD] = SIGNAL_DESCRIPTIONS[pending]
     if not result:
         raise RuntimeError("2025年起没有可输出的FNDX行情。")
     return sorted(result, key=lambda r: r["Date"], reverse=True)
 
 
+def add_strategy_position_status(
+    fndx_rows: list[dict[str, str]],
+    dia_rows: list[dict[str, str]],
+    voo_rows: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """两套独立状态机共享同一行情，内部持仓不写入XLSX。"""
+    market = prepare_market(fndx_rows, dia_rows, voo_rows)
+    single = replay_strategy(market)
+    two_day = replay_strategy(market, two_day=True)
+    two_day_by_date = {row["Date"]: row for row in two_day}
+    for row in single:
+        other = two_day_by_date[row["Date"]]
+        row[SINGLE_ACTION_FIELD] = row[SIGNAL_FIELD]
+        row[TWO_DAY_ACTION_FIELD] = other[SIGNAL_FIELD]
+        if row.get("_is_completed", "1") != "1":
+            row[SINGLE_ACTION_FIELD] = PREVIEW_PREFIX + row[SINGLE_ACTION_FIELD] + PREVIEW_SUFFIX
+            row[TWO_DAY_ACTION_FIELD] = PREVIEW_PREFIX + row[TWO_DAY_ACTION_FIELD] + PREVIEW_SUFFIX
+        row["_two_day_position"] = other[POSITION_FIELD]
+        row["_two_day_next_open_position"] = other["_next_open_position"]
+    return single
+
+
+def describe_current_advice(row: dict[str, str], *, two_day: bool = False) -> str:
+    """将模拟仓位与盘中条件翻译为可执行的次日建议，不提前改变仓位。"""
+    field = TWO_DAY_ACTION_FIELD if two_day else SINGLE_ACTION_FIELD
+    holding = row["_two_day_position"] if two_day else row[POSITION_FIELD]
+    action = row[field].removeprefix(PREVIEW_PREFIX).removesuffix(PREVIEW_SUFFIX)
+    if "待买入" in action:
+        advice = "准备买入；如果收盘仍满足条件，下一交易日开盘满仓买入。"
+    elif "待卖出" in action:
+        advice = "准备清仓；如果收盘仍满足条件，下一交易日开盘卖出全部仓位。"
+    elif action == "继续持仓":
+        advice = "继续持仓，目前没有新的卖出信号；收盘后再确认。"
+    else:
+        advice = "继续空仓等待，目前没有新的买入信号；收盘后再确认。"
+    return f"策略模拟当前{holding}。{advice}"
+
+
 def write_xlsx(rows: list[dict[str, str]], output_file: Path) -> None:
+    """重新生成8列表格，不写入批注或批注关系文件。"""
     sheet_rows = [XLSX_FIELDNAMES] + [
-        [row.get(fieldname, "") for fieldname in XLSX_FIELDNAMES] for row in rows
+        [row.get(fieldname, "") for fieldname in XLSX_FIELDNAMES]
+        for row in rows
+        if date.fromisoformat(row["Date"]) >= OUTPUT_START_DATE
     ]
 
-    with zipfile.ZipFile(output_file, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", build_content_types_xml())
-        archive.writestr("_rels/.rels", build_root_rels_xml())
-        archive.writestr("xl/workbook.xml", build_workbook_xml())
-        archive.writestr("xl/_rels/workbook.xml.rels", build_workbook_rels_xml())
-        archive.writestr("xl/styles.xml", build_styles_xml())
-        archive.writestr("xl/worksheets/sheet1.xml", build_sheet_xml(sheet_rows))
+    output_file = Path(output_file)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".fndx_", suffix=".xlsx", dir=output_file.parent
+    )
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", build_content_types_xml())
+            archive.writestr("_rels/.rels", build_root_rels_xml())
+            archive.writestr("xl/workbook.xml", build_workbook_xml())
+            archive.writestr("xl/_rels/workbook.xml.rels", build_workbook_rels_xml())
+            archive.writestr("xl/styles.xml", build_styles_xml())
+            archive.writestr("xl/worksheets/sheet1.xml", build_sheet_xml(sheet_rows))
+        os.replace(temporary, output_file)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def build_content_types_xml() -> str:
@@ -625,21 +751,26 @@ def build_styles_xml() -> str:
     <numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>
     <numFmt numFmtId="165" formatCode="0.00"/>
   </numFmts>
-  <fonts count="2">
+  <fonts count="4">
     <font><sz val="11"/><name val="Calibri"/></font>
     <font><sz val="11"/><name val="Calibri"/><color rgb="FFFF0000"/></font>
+    <font><b/><sz val="11"/><name val="Calibri"/><color rgb="FFFFFFFF"/></font>
+    <font><sz val="11"/><name val="Calibri"/><color rgb="FF996600"/></font>
   </fonts>
-  <fills count="2">
+  <fills count="3">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF24516C"/><bgColor indexed="64"/></patternFill></fill>
   </fills>
   <borders count="1"><border/></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="4">
-    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
-    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-    <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+  <cellXfs count="6">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
   </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>"""
@@ -651,36 +782,52 @@ def build_sheet_xml(sheet_rows: list[list[str]]) -> str:
         cells_xml = []
         for column_index, value in enumerate(values, start=1):
             cell_ref = f"{column_letter(column_index)}{row_number}"
-            if row_number > 1 and column_index == 1 and value:
+            if row_number == 1:
+                cells_xml.append(
+                    f'<c r="{cell_ref}" s="4" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+                )
+            elif column_index == 1 and value:
                 trade_date = datetime.strptime(value, "%Y-%m-%d").date()
                 excel_serial = (trade_date - date(1899, 12, 30)).days
                 cells_xml.append(f'<c r="{cell_ref}" s="1"><v>{excel_serial}</v></c>')
             elif (
                 row_number > 1
                 and XLSX_FIELDNAMES[column_index - 1]
-                in {"复权日收益率", "距离10日均线距离", "距离30日均线距离"}
+                in {"Open", "Adj Open", "Close", "Adj Close", "复权日收益率",
+                    "距离10日均线距离", "距离30日均线距离"}
                 and value
             ):
                 cells_xml.append(f'<c r="{cell_ref}" s="2"><v>{float(value):.2f}</v></c>')
             elif (
                 row_number > 1
-                and XLSX_FIELDNAMES[column_index - 1]
-                in {"10日/20日均线状态", "5日/30日均线状态", POSITION_FIELD}
-                and value in {"死叉", "空仓"}
+                and (
+                    (XLSX_FIELDNAMES[column_index - 1]
+                     in {"10日/20日均线状态", "5日/30日均线状态", POSITION_FIELD}
+                     and value in {"死叉", "空仓"})
+                    or (XLSX_FIELDNAMES[column_index - 1] in {SINGLE_ACTION_FIELD, TWO_DAY_ACTION_FIELD}
+                        and value.removeprefix(PREVIEW_PREFIX).startswith(tuple(SIGNAL_DESCRIPTIONS.values())))
+                )
             ):
                 cells_xml.append(
                     f'<c r="{cell_ref}" s="3" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+                )
+            elif value.endswith(PREVIEW_SUFFIX):
+                cells_xml.append(
+                    f'<c r="{cell_ref}" s="5" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
                 )
             else:
                 cells_xml.append(
                     f'<c r="{cell_ref}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
                 )
-        rows_xml.append(f'<row r="{row_number}">{"".join(cells_xml)}</row>')
+        height = 32 if row_number == 1 else (58 if any(PREVIEW_SUFFIX in v for v in values) else 22)
+        rows_xml.append(f'<row r="{row_number}" ht="{height}" customHeight="1">{"".join(cells_xml)}</row>')
 
     return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
   <cols>
-    <col min="1" max="{len(XLSX_FIELDNAMES)}" width="14" customWidth="1"/>
+    <col min="1" max="6" width="16" customWidth="1"/>
+    <col min="7" max="8" width="28" customWidth="1"/>
   </cols>
   <sheetData>
     {"".join(rows_xml)}
@@ -701,38 +848,64 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-pause",
         action="store_true",
-        help="Exit immediately after running. Useful when called from terminal or scheduler.",
+        help="兼容旧命令行参数；程序默认运行结束后自动退出。",
     )
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
+def main() -> int:
+    parse_args()
     output_file = Path(__file__).resolve().with_name(OUTPUT_FILE_NAME)
-    today = date.today()
+    exit_code = 0
 
     try:
-        fndx_rows = fetch_symbol_rows(SYMBOL, today)
-        dia_rows = fetch_symbol_rows("DIA", today)
-        voo_rows = fetch_symbol_rows("VOO", today)
-        rows = add_strategy_position_status(fndx_rows, dia_rows, voo_rows)
+        today = datetime.now(exchange_timezone({})).date()
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = {executor.submit(fetch_symbol_rows, symbol, today): symbol
+                       for symbol in (SYMBOL, "DIA", "VOO")}
+            downloaded = {}
+            for future in as_completed(futures):
+                symbol = futures[future]
+                try:
+                    downloaded[symbol] = future.result()
+                except Exception as exc:
+                    raise RuntimeError(f"{symbol}取数失败：{exc}") from exc
+        rows = add_strategy_position_status(
+            downloaded[SYMBOL], downloaded["DIA"], downloaded["VOO"]
+        )
         write_xlsx(rows, output_file)
 
         print(f"Saved {len(rows)} rows to {output_file}")
         print("仓位状态为当日开盘后的实际仓位，收盘信号在下一交易日开盘执行。")
+        print("最后两列分别展示单日版、两日版的次日操作，次日指下一美股交易日。")
+        print("两日涨跌幅为相邻两日涨跌幅直接相加，允许一涨一跌。")
+        print("盘中操作标记为预估，须等收盘确认；XLSX无批注。")
         print("2025年首个交易日期初空仓，2024年行情仅用于预热。")
-        print(f"Output date range: {OUTPUT_START_DATE:%Y-%m-%d} to {today:%Y-%m-%d}")
+        print(f"实际输出范围：{rows[-1]['Date']} 至 {rows[0]['Date']}")
         if rows:
             print(
                 f"Latest row: {rows[0]['Date']}, "
                 f"Open {rows[0]['Open']}, Adj Open {rows[0]['Adj Open']}, "
                 f"Close {rows[0]['Close']}, "
                 f"Adj Close {rows[0]['Adj Close']}, "
-                f"仓位状态 {rows[0][POSITION_FIELD]}"
+                f"单日版仓位 {rows[0][POSITION_FIELD]}，"
+                f"两日版仓位 {rows[0]['_two_day_position']}"
             )
+            print(f"{SINGLE_ACTION_FIELD}：{rows[0][SINGLE_ACTION_FIELD]}")
+            print(f"{TWO_DAY_ACTION_FIELD}：{rows[0][TWO_DAY_ACTION_FIELD]}")
+            if rows[0].get("_is_completed", "1") != "1":
+                print("盘中建议基于三只ETF最新可用价格，假设收盘维持当前条件。")
+                print("单日版建议　" + describe_current_advice(rows[0]))
+                print("两日版建议　" + describe_current_advice(rows[0], two_day=True))
+                single_target = rows[0]["_next_open_position"]
+                two_day_target = rows[0]["_two_day_next_open_position"]
+                if single_target != two_day_target:
+                    print("两版预估目标仓位不同，请按预先选定的执行方案处理。")
+                print("建议随行情变化，请在收盘后重新运行确认；模拟仓位不代表实际成交。")
             print(
-                f"下一交易日开盘目标：{rows[0]['_next_open_position']}"
-                + ("（盘中暂沿用当前仓位，待收盘确认）"
+                f"下一交易日开盘目标：单日版{rows[0]['_next_open_position']}，"
+                f"两日版{rows[0]['_two_day_next_open_position']}"
+                + ("（按盘中最新价假设收盘计算）"
                    if rows[0].get("_is_completed", "1") != "1" else "")
             )
     except PermissionError as exc:
@@ -742,13 +915,13 @@ def main() -> None:
         )
         print(f"Output file: {output_file}", file=sys.stderr)
         print(f"Details: {exc}", file=sys.stderr)
-        if args.no_pause:
-            raise
+        exit_code = 1
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        if args.no_pause:
-            raise
+        exit_code = 1
+
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
